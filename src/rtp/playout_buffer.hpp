@@ -97,7 +97,6 @@ private:
     unsigned int rtpTimestamp;                                   // The RTP timestamp of the frame
     std::chrono::steady_clock::time_point arrivalTime;  // Arrival time of the first packet in the frame
     std::chrono::steady_clock::time_point playoutTime;  // The expected playout time of the frame
-    std::chrono::steady_clock::time_point deletionTime; // The deletion time of the frame
     
     bool decoded      = false; // If the frame has been decoded or not.
     bool mBit         = false; // If the 'm' bit has been set on the frame (if the last packet has arrived or not).
@@ -126,7 +125,7 @@ private:
     std::list<std::unique_ptr<BufferFrame>> frames; // A list of frames
     std::optional<unsigned int> lastPoppedTimestamp; // RTP timestamp of the last frame handed to the decoder
 
-    long long playoutDelayUs; // The delay for playing out in nanoseconds
+    long long playoutDelayUs; // The delay for playing out in microseconds
     volatile int *offsetMs;   // The offset in milliseconds
 
     std::mutex frameMutex;    // A mutex used for locking the frame list before
