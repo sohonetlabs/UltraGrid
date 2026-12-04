@@ -5,7 +5,7 @@
 #include <functional>
 #include <math.h>
 
-#define DELAY_NANOSECONDS 0.032 * 1000 * 1000
+#define DEFAULT_PLAYOUT_DELAY_US (32 * 1000)
 #define PLAYOUT_BUFFER_MAGIC 0xcafebabe
 
 /**
@@ -15,7 +15,7 @@ PlayoutBuffer::PlayoutBuffer(volatile int* delayMs) : offsetMs(delayMs) {
     // Playout delay... should really be adaptive, based on the
     // jitter, but we use a (conservative) fixed 32ms delay for
     // now (2 video frames at 60fps).                          
-    this->playoutDelayUs = DELAY_NANOSECONDS;
+    this->playoutDelayUs = DEFAULT_PLAYOUT_DELAY_US;
     this->stats = PlayoutBufferStats();
 }
 
@@ -229,9 +229,7 @@ BufferFrame::BufferFrame(unsigned int rtpTimestamp, long long playoutDelayUs) : 
     // Set the arrival time as now
     this->arrivalTime = std::chrono::steady_clock::now();
     // Set the playout time as the arrival time plus the playout delay
-    this->playoutTime = this->arrivalTime + std::chrono::nanoseconds(playoutDelayUs);
-    // Set the deletion time as the playout time plus the playout delay again
-    this->deletionTime = this->playoutTime + std::chrono::nanoseconds(playoutDelayUs);
+    this->playoutTime = this->arrivalTime + std::chrono::microseconds(playoutDelayUs);
 }
 
 BufferFrame::~BufferFrame() {
