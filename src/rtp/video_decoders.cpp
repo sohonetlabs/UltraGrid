@@ -169,7 +169,6 @@ typedef void (*change_il_t)(char *dst, char *src, int linesize, int height, void
 // prototypes
 static bool reconfigure_decoder(struct state_video_decoder *decoder,
                 struct video_desc desc, codec_t comp_int_fmt, bool desc_changed);
-static int check_for_mode_change(struct state_video_decoder *decoder, uint32_t *hdr);
 static steady_clock::duration wait_for_framebuffer_swap(struct state_video_decoder *decoder);
 static void *fec_thread(void *args);
 static void *decompress_thread(void *args);
@@ -473,6 +472,11 @@ static void *fec_thread(void *args) {
                                 char *fec_out_buffer = NULL;
                                 int fec_out_len = 0;
 
+                                if (data->recv_frame->tiles[pos].data == nullptr) {
+                                        verbose_msg("[decoder] FEC: no packets received for substream %d.\n", pos);
+                                        goto cleanup;
+                                }
+
                                 if (data->recv_frame->tiles[pos].data_len != (unsigned int) sum_map(data->pckt_list[pos])) {
                                         debug_msg("Frame incomplete - substream %d, buffer %d: expected %u bytes, got %u.\n", pos,
                                                         (unsigned int) data->buffer_num[pos],
@@ -502,7 +506,9 @@ static void *fec_thread(void *args) {
                                 fec_out_len -= sizeof(video_payload_hdr_t);
 
                                 struct video_desc network_desc;
-                                parse_video_hdr(video_hdr, &network_desc);
+                                if (!parse_video_hdr(video_hdr, &network_desc)) {
+                                        goto cleanup;
+                                }
                                 if (!video_desc_eq_excl_param(decoder->received_vid_desc,
                                                         network_desc, PARAM_TILE_COUNT)) {
                                         // A frame may trigger only one reconfigure. If it was put back after its
@@ -1888,22 +1894,6 @@ static int reconfigure_if_needed(struct state_video_decoder *decoder,
 #endif
         return TRUE;
 }
-/**
- * Checks if network format has changed.
- *
- * @param decoder decoder state
- * @param hdr     raw RTP payload header
- *
- * @return TRUE if format changed (and reconfiguration was successful), FALSE if not
- */
-static int check_for_mode_change(struct state_video_decoder *decoder,
-                uint32_t *hdr)
-{
-        struct video_desc network_desc;
-
-        parse_video_hdr(hdr, &network_desc);
-        return reconfigure_if_needed(decoder, network_desc);
-}
 
 #define ERROR_GOTO_CLEANUP ret = FALSE; goto cleanup;
 #define max(a, b)       (((a) > (b))? (a): (b))
@@ -1933,7 +1923,7 @@ struct PacketData {
 FecData getFecData(rtp_packet& pckt);
 bool checkDecryption(state_video_decoder* decoder, rtp_packet& pckt);
 void buildFrame(const std::vector<PacketData>& packetDataVec, UIntPair block, bool decrypt, openssl_mode cryptoMode,
-                state_video_decoder* decoder, unsigned int packetType, size_t bufferLength, video_frame* frame,
+                state_video_decoder* decoder, unsigned int packetType, video_frame* frame,
                 map<int, int>* fecPacketData, openssl_decrypt* decryption);
 
 /**
@@ -1995,7 +1985,7 @@ bool checkDecryption(state_video_decoder* decoder, rtp_packet& pckt) {
  *        not matter in the race condition this generates.
  */
 void buildFrame(const std::vector<PacketData>& packetDataVec, UIntPair block, bool decrypt, openssl_mode cryptoMode,
-                state_video_decoder* decoder, unsigned int packetType, size_t bufferLength, video_frame* frame,
+                state_video_decoder* decoder, unsigned int packetType, video_frame* frame,
                 map<int, int>* fecPacketData, openssl_decrypt* decryption)
 {
     int prints = 0;
@@ -2016,9 +2006,9 @@ void buildFrame(const std::vector<PacketData>& packetDataVec, UIntPair block, bo
             packetData.length = decryptedLength;
         }
 
-        // Create a context to capture the lock whilst writing to the fecPacketData
-        {
-            std::unique_lock<std::mutex> stateLock = std::unique_lock<std::mutex>(decoder->lock);
+        bool lineDecoded = (packetType == PT_VIDEO || packetType == PT_ENCRYPT_VIDEO) && decoder->decoder_type == LINE_DECODER;
+        if (lineDecoded) {
+            std::lock_guard<std::mutex> stateLock(decoder->lock);
             fecPacketData[packetData.substream][(int) packetData.position] = packetData.length;
         }
 
@@ -2026,7 +2016,7 @@ void buildFrame(const std::vector<PacketData>& packetDataVec, UIntPair block, bo
         if(packetData.length > 0) {
             size_t len = packetData.length;
 
-            if ((packetType == PT_VIDEO || packetType == PT_ENCRYPT_VIDEO) && decoder->decoder_type == LINE_DECODER) {
+            if (lineDecoded) {
                 struct tile* tile = nullptr;
 
                 if (!decoder->merged_fb) {
@@ -2107,20 +2097,22 @@ void buildFrame(const std::vector<PacketData>& packetDataVec, UIntPair block, bo
                 }
             } 
             // PT_VIDEO_LDGM or external decoder
-            else { 
-                if (packetData.position + len > bufferLength) {
+            else {
+                size_t tileLength = frame->tiles[packetData.substream].data_len;
+                if (packetData.position + len > tileLength) {
                     if((prints % 100) == 0) {
                         log_msg(LOG_LEVEL_ERROR, "WARNING!! Discarding input data as frame buffer is too small.\n"
                                         "Well this should not happened. Expect troubles pretty soon.\n");
                     }
                     prints++;
-                    len = max<int>(0, bufferLength - packetData.position);
+                    len = packetData.position < tileLength ? tileLength - packetData.position : 0;
                 }
 
-                if(packetData.data) {
-                    // Simply copy the available memory into the frame. Meaningful processing will
-                    // be completed on the data further on
+                if (len > 0 && packetData.data) {
                     memcpy(frame->tiles[packetData.substream].data + packetData.position, (unsigned char*) packetData.data, len);
+                    // Only copied bytes are recorded, otherwise FEC treats discarded data as received
+                    std::lock_guard<std::mutex> stateLock(decoder->lock);
+                    fecPacketData[packetData.substream][(int) packetData.position] = len;
                 }
             }
         }
@@ -2151,6 +2143,7 @@ bool decode_video_frame(std::unique_ptr<BufferFrame> bufferFrame, vcodec_state* 
     unsigned int frame_size = 0;
 
     std::vector<uint32_t> bufferNum(maxSubstreams);
+    std::vector<size_t> substreamBufferLength(maxSubstreams);
 
     // Allocate memory for the video frame being built
     struct video_frame* frame = vf_alloc(maxSubstreams);
@@ -2163,7 +2156,6 @@ bool decode_video_frame(std::unique_ptr<BufferFrame> bufferFrame, vcodec_state* 
     FecData fecData = {};
 
     int bufferNumber = 0;
-    int bufferLength = 0;
     int packetType = 0;
     bool decrypt = false;
 
@@ -2255,7 +2247,12 @@ bool decode_video_frame(std::unique_ptr<BufferFrame> bufferFrame, vcodec_state* 
                  */
                 // Set the pointer to the beginning of the header from the packet
                 auto header = (unsigned int*) packet.data;
-                if (check_for_mode_change(decoder, header)) {
+                struct video_desc network_desc;
+                if (!parse_video_hdr(header, &network_desc)) {
+                    vf_free(frame);
+                    return false;
+                }
+                if (reconfigure_if_needed(decoder, network_desc)) {
 #ifdef RECONFIGURE_IN_FUTURE_THREAD
                     vf_free(frame);
                                 return FALSE;
@@ -2319,12 +2316,15 @@ bool decode_video_frame(std::unique_ptr<BufferFrame> bufferFrame, vcodec_state* 
         bufferNumber = headerSubBuf & 0x3fffff;
         // The position of the data is in the 2nd element of the header
         dataPos = (size_t) ntohl(header[1]);
-        // The buffer length is in the 3rd element of the header
-        bufferLength = ntohl(header[2]);
 
         // Store the largest seen substream so we can check to see if the decoder
         // is correctly configured
         largestSubstream = std::max<unsigned int>(largestSubstream, substream);
+        // Each substream (eg. 3D eye) is compressed separately, so buffer lengths differ
+        if (substream < static_cast<unsigned int>(maxSubstreams)) {
+            substreamBufferLength[substream] = ntohl(header[2]);
+            bufferNum[substream] = bufferNumber;
+        }
 
         switch(packetType) {
             // If the video is not encrypted, then the data and the length are just simple functions
@@ -2396,8 +2396,6 @@ bool decode_video_frame(std::unique_ptr<BufferFrame> bufferFrame, vcodec_state* 
         packetData.data = data;
         packetData.header = header;
         videoPackets.emplace_back(packetData);
-
-        bufferNum[substream] = bufferNumber;
     }
 
     // Check to see if the largest substream found when processing the packets exceeds 
@@ -2433,21 +2431,28 @@ bool decode_video_frame(std::unique_ptr<BufferFrame> bufferFrame, vcodec_state* 
         decoder->buffer_swapped = false;
     }
     else {
-        for(int i = 0; i < static_cast<int>(largestSubstream) + 1; i++) {
-            frame->tiles[i].data = (char *) malloc(bufferLength + PADDING);
-            frame->tiles[i].data_len = bufferLength;
+        for(int i = 0; i < maxSubstreams; i++) {
+            if (substreamBufferLength[i] == 0) {
+                LOG_ONCE(LOG_LEVEL_WARNING, to_fourcc('U', 'M', 'S', 'S'), MOD_NAME "Dropping frames missing a substream (expected "
+                        + std::to_string(maxSubstreams) + "). If this persists, did you set the -M option?\n");
+                LOG(LOG_LEVEL_VERBOSE) << MOD_NAME << "No packets received for substream " << i << ", dropping frame\n";
+                ret = false;
+                goto cleanup;
+            }
+            frame->tiles[i].data = (char *) malloc(substreamBufferLength[i] + PADDING);
+            frame->tiles[i].data_len = substreamBufferLength[i];
         }
     }
 
     threadPool.Start();
     for(UIntPair block : packetBlocks) {
         // Use lambda to construct function to pass into thread
-        std::function<void(struct openssl_decrypt*)> job = [block, videoPackets, cryptoMode, decoder, packetType, bufferLength, frame, &fecPacketData, decrypt]
+        std::function<void(struct openssl_decrypt*)> job = [block, videoPackets, cryptoMode, decoder, packetType, frame, &fecPacketData, decrypt]
         // Our thread pools allow per thread resources to be sent, so send encryption block
         (struct openssl_decrypt* decryption) 
         {
             // Build frame
-            buildFrame(videoPackets, block, decrypt, cryptoMode, decoder, packetType, bufferLength, frame, fecPacketData.get(), decryption);
+            buildFrame(videoPackets, block, decrypt, cryptoMode, decoder, packetType, frame, fecPacketData.get(), decryption);
         };
         threadPool.QueueJob(job);
     }
