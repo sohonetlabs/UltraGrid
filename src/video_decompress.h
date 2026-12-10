@@ -39,7 +39,7 @@
  *
  */
 
-#define VIDEO_DECOMPRESS_ABI_VERSION 6
+#define VIDEO_DECOMPRESS_ABI_VERSION 7
 
 /**
  * @defgroup video_decompress Video Decompress
@@ -142,16 +142,26 @@ typedef  void (*decompress_done_t)(void *);
  * @param state Decoder state
  * @param compressed A pointer to the compressed data
  * @param compressed_len The length of the compressed data
+ * @param frame_seq Buffer number of the frame, returned by peek once decoded
 */
-typedef decompress_status (*decompress_async_push_t)(void *state, unsigned char *compressed, unsigned int compressed_len, codec_t* internal_codec);
+typedef decompress_status (*decompress_async_push_t)(void *state, unsigned char *compressed, unsigned int compressed_len, uint32_t frame_seq, codec_t* internal_codec);
 
 /**
  * Decompress Async pop
  * @param state Decoder state
  * @param status The decompression status
- * @param video_frame The frame to write the decompressed items into
+ * @param video_frame The frame to write the decompressed items into, or NULL to discard it
+ * @param frame_seq Only pop if the next frame has this buffer number, as returned by peek
 */
-typedef void (*decompress_async_pop_t)(void *state, decompress_status *status, struct video_frame *display_frame, int tile_index);
+typedef void (*decompress_async_pop_t)(void *state, decompress_status *status, struct video_frame *display_frame, int tile_index, uint32_t frame_seq);
+
+/**
+ * Decompress Async peek, required by modules implementing push and pop
+ * @param state Decoder state
+ * @param frame_seq Buffer number of the next frame pop would return
+ * @return whether a decoded frame is waiting
+*/
+typedef bool (*decompress_async_peek_t)(void *state, uint32_t *frame_seq);
 
 /**
  * Struct of this type defines decompressor for codec to specified output codec.
@@ -187,6 +197,7 @@ struct video_decompress_info {
         decompress_get_available_decoders_t get_available_decoders;
         decompress_async_push_t push;
         decompress_async_pop_t pop;
+        decompress_async_peek_t peek;
 };
 
 bool decompress_init_multi(codec_t from,
@@ -226,12 +237,16 @@ decompress_status decompress_frame_async_push(
                 struct state_decompress *s,
                 unsigned char *compressed,
                 unsigned int compressed_len,
+                uint32_t frame_seq,
                 codec_t *internal_codec);
 
 void decompress_frame_async_pop(struct state_decompress* s,
                                 decompress_status *status,
                                 struct video_frame *display_frame,
-                                int tile_index);
+                                int tile_index,
+                                uint32_t frame_seq);
+
+bool decompress_frame_async_peek(struct state_decompress *s, uint32_t *frame_seq);
 
 int decompress_get_property(struct state_decompress *state,
                 int property,

@@ -644,6 +644,7 @@ static void *decompress_worker_async_push(void *data)
         d->ret = decompress_frame_async_push(decoder->decompress_state.at(d->pos),
                                              (unsigned char *) d->compressed->tiles[d->pos].data,
                                              d->compressed->tiles[d->pos].data_len,
+                                             static_cast<uint32_t>(d->buffer_num),
                                              &d->internal_codec);
         return d;
 }
@@ -831,33 +832,37 @@ static void *decompress_thread(void *args) {
                                 }
                         }
 
-                        // Process the results of the decompression
+                        bool got_all_frames = true;
+                        bool blacklisted = false;
                         for (int pos = 0; pos < tile_count; ++pos) {
-                                // Check if the decompression module signalled that a reconfiguration is necessary.
-                                if (data[pos].ret == DECODER_GOT_CODEC) {
+                                switch (data[pos].ret) {
+                                case DECODER_GOT_FRAME:
+                                        break;
+                                case DECODER_GOT_CODEC:
                                         LOG(LOG_LEVEL_NOTICE) << MOD_NAME << "Detected internal codec: " << get_codec_name(data[pos].internal_codec) << "\n";
                                         decoder->msg_queue.push(new main_msg_reconfigure(decoder->received_vid_desc, nullptr, true, data[pos].internal_codec));
                                         goto skip_frame;
-                                }
-
-                                // If there was no frame sent back from decompression module check what to do
-                                if (data[pos].ret != DECODER_GOT_FRAME){
-                                        // If the decompression module reports it cannot decode, then blacklist the current codec
-                                        // and attempt a reconfiguration.
-                                        if (data[pos].ret == DECODER_CANT_DECODE){
-                                                if(blacklist_current_out_codec(decoder))
+                                case DECODER_CANT_DECODE:
+                                        got_all_frames = false;
+                                        if (!blacklisted) {
+                                                blacklisted = true;
+                                                if (blacklist_current_out_codec(decoder))
                                                         decoder->msg_queue.push(new main_msg_reconfigure(decoder->received_vid_desc, nullptr, true));
                                         }
-
-                                        // If the decompression module is asynchronous then mark the msg as being displayed
-                                        // as we don't want to mark the frame buffer as being swapped.
-                                        if(data[pos].ret == DECODER_FRAME_PUSHED) {
-                                            msg->is_displayed = true;
-                                        }
-
-                                        // We want to skip the frame if no frame was given back.
-                                        goto skip_frame;
+                                        break;
+                                case DECODER_FRAME_PUSHED:
+                                        got_all_frames = false;
+                                        // The display thread collects async frames, so the frame buffer
+                                        // must not be marked as swapped here.
+                                        msg->is_displayed = true;
+                                        break;
+                                default:
+                                        got_all_frames = false;
+                                        break;
                                 }
+                        }
+                        if (!got_all_frames) {
+                                goto skip_frame;
                         }
                 } else {
                         if (decoder->frame->decoder_overrides_data_len == TRUE) {
@@ -921,30 +926,74 @@ static long long get_force_putf_timeout() {
     return static_cast<long long>(unit_evaluate_dbl(drop_policy->second.c_str(), true) * NS_IN_SEC);
 }
 
+/// Signed distance from b to a in buffer numbers, which wrap at BUFNUM_BITS
+static int32_t buffer_num_diff(uint32_t a, uint32_t b)
+{
+    constexpr unsigned shift = 32 - BUFNUM_BITS;
+    return static_cast<int32_t>((a - b) << shift) >> shift;
+}
+
 /**
  * Collect the display frame from the asynchronous decompression API.
+ *
+ * Each tile (eg. 3D eye) is decoded by its own decompressor, which can drop or fail a frame
+ * independently, so tiles are only displayed together once they come from the same frame.
  */
 static bool async_collect_frame(state_video_decoder* decoder) {
-    // Get the tile count from the existing frame
     int tile_count = 0;
     if(decoder->frame) {
         tile_count = static_cast<int>(decoder->frame->tile_count);
     }
+    if (tile_count == 0) {
+        return decoder->should_display.load();
+    }
 
-    // Loop until we the decompression module has written into every tile (or the display thread is shutdown)
-    std::vector<decompress_status> decompress_statuses = std::vector<decompress_status>(tile_count, DECODER_NO_FRAME);
-    while(!std::all_of(decompress_statuses.begin(), decompress_statuses.end(), [](decompress_status status){return status == DECODER_GOT_FRAME;}) && decoder->should_display.load()) {
-        for(int i = 0; i < tile_count; i++) {
-            // Request a decompression is the decompress state is set, and the decoder frame is populated.
-            if(decompress_statuses[i] != DECODER_GOT_FRAME && !decoder->decompress_state.empty() && decoder->decompress_state.at(i) && decoder->frame) {
-                decompress_frame_async_pop(decoder->decompress_state.at(i), &(decompress_statuses[i]), decoder->frame, i);
+    std::vector<uint32_t> heads(tile_count);
+    while (decoder->should_display.load()) {
+        // Check all decoders to ensure that there is a frame available on them all
+        bool all_ready = decoder->decompress_state.size() >= static_cast<size_t>(tile_count);
+        for (int i = 0; all_ready && i < tile_count; i++) {
+            all_ready = decoder->decompress_state.at(i) != nullptr
+                    && decompress_frame_async_peek(decoder->decompress_state.at(i), &heads[i]);
+        }
+        if (!all_ready) {
+            std::this_thread::sleep_for(std::chrono::microseconds(500));
+            continue;
+        }
+
+        // Check what the "newest" frame is from the decoder buffers
+        uint32_t newest = *std::max_element(heads.begin(), heads.end(),
+                [](uint32_t a, uint32_t b) { return buffer_num_diff(a, b) < 0; });
+        bool paired = true;
+        for (int i = 0; i < tile_count; i++) {
+            if (heads[i] != newest) {
+                decompress_status discarded;
+                decompress_frame_async_pop(decoder->decompress_state.at(i), &discarded, nullptr, i, heads[i]);
+                paired = false;
             }
+        }
+
+        // If we're attempting to output a frame but what we've collected isn't a pair, then we need to discard
+        // because otherwise output will be out of sync.
+        if (!paired) {
+            LOG_ONCE(LOG_LEVEL_WARNING, to_fourcc('U', 'R', 'S', 'Y'), MOD_NAME "Discarding frames to keep substreams in sync.\n");
+            LOG(LOG_LEVEL_VERBOSE) << MOD_NAME << "Discarded decoded tiles older than buffer " << newest << "\n";
+            continue;
+        }
+
+        // The decoder may drop a full queue's head between peek and pop
+        bool all_popped = true;
+        for (int i = 0; i < tile_count; i++) {
+            decompress_status status;
+            decompress_frame_async_pop(decoder->decompress_state.at(i), &status, decoder->frame, i, newest);
+            all_popped = all_popped && status == DECODER_GOT_FRAME;
+        }
+        if (all_popped) {
+            return true;
         }
     }
 
-    // If the display loop is still true then the only way to get to
-    // this code is if we collected a frame.
-    return decoder->should_display.load();
+    return false;
 }
 
 /**

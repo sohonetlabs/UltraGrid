@@ -250,6 +250,7 @@ decompress_status decompress_frame_async_push(
                 struct state_decompress *s,
                 unsigned char *compressed,
                 unsigned int compressed_len,
+                uint32_t frame_seq,
                 codec_t *internal_codec)
 {
         assert(s->magic == DECOMPRESS_MAGIC);
@@ -257,6 +258,7 @@ decompress_status decompress_frame_async_push(
         return s->functions->push(s->state,
                                   compressed,
                                   compressed_len,
+                                  frame_seq,
                                   internal_codec);
 }
 
@@ -265,11 +267,19 @@ void decompress_frame_async_pop(
                     struct state_decompress* s,
                     decompress_status *status,
                     struct video_frame *display_frame,
-                    int tile_index) {
+                    int tile_index,
+                    uint32_t frame_seq) {
     s->functions->pop(s->state,
                       status,
                       display_frame,
-                      tile_index);
+                      tile_index,
+                      frame_seq);
+}
+
+/** @copydoc decompress_async_peek_t */
+bool decompress_frame_async_peek(struct state_decompress *s, uint32_t *frame_seq)
+{
+        return s->functions->peek != nullptr && s->functions->peek(s->state, frame_seq);
 }
 
 /** @copydoc decompress_get_property_t */
