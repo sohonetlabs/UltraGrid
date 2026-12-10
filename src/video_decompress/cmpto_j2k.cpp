@@ -66,14 +66,26 @@
 #include <utility>
 
 constexpr const int DEFAULT_TILE_LIMIT = 1;
-/// maximal size of queue for decompressed frames
-constexpr const int DEFAULT_MAX_QUEUE_SIZE = 2;
+/// Bounds memory when the display stops collecting, e.g. while the other 3D eye is stalled
+constexpr const size_t MAX_DECODED_QUEUE_LEN = 8;
 /// maximal number of concurrently decompressed frames
 constexpr const int DEFAULT_MAX_IN_FRAMES = 4;
 constexpr const int64_t DEFAULT_MEM_LIMIT = 1000000000LL;
 constexpr const char *MOD_NAME = "[J2K dec.] ";
 
 using namespace std;
+
+struct decoded_frame {
+        char *data;
+        size_t len;
+        uint32_t frame_seq;
+};
+
+/// Carried through the codec as image custom data
+struct image_tag {
+        StageLatencyStats::clock::time_point pushed_at;
+        uint32_t frame_seq;
+};
 
 struct state_decompress_j2k {
         state_decompress_j2k(unsigned int mif)
@@ -86,13 +98,14 @@ struct state_decompress_j2k {
         int stream_bit_depth{}; ///< of the codestreams decoded since the last reconfigure
 
         mutex lock;
-        queue<pair<char *, size_t>> decompressed_frames; ///< buffer, length
+        queue<decoded_frame> decompressed_frames;
         int pitch;
         pthread_t thread_id{};
         unsigned int max_in_frames; ///< maximal frames that can be "in progress"
         unsigned int in_frames{}; ///< actual number of decompressed frames
 
         unsigned long long int dropped{}; ///< number of dropped frames because queue was full
+        unsigned long long int uncollected_dropped{}; ///< guarded by lock
 
         StageLatencyStats decode_stats{"J2K decode stats", true};
 
@@ -167,13 +180,16 @@ static void *decompress_j2k_worker(void *args) {
 
         void *custom_data;
         size_t custom_data_size;
-        StageLatencyStats::clock::time_point pushed_at;
-        if (cmpto_j2k_dec_img_get_custom_data(img, &custom_data, &custom_data_size) == CMPTO_OK
-                && custom_data_size == sizeof pushed_at) {
-            memcpy(&pushed_at, custom_data, sizeof pushed_at);
-            auto now = StageLatencyStats::clock::now();
-            s->decode_stats.record(now - pushed_at, s->desc.fps, now);
+        image_tag tag{};
+        if (cmpto_j2k_dec_img_get_custom_data(img, &custom_data, &custom_data_size) != CMPTO_OK
+                || custom_data_size != sizeof tag) {
+            log_msg(LOG_LEVEL_ERROR, "%sDecoded image has no frame tag, dropping it\n", MOD_NAME);
+            CHECK_OK(cmpto_j2k_dec_img_destroy(img), "Unable to to return processed image", NOOP);
+            continue;
         }
+        memcpy(&tag, custom_data, sizeof tag);
+        auto now = StageLatencyStats::clock::now();
+        s->decode_stats.record(now - tag.pushed_at, s->desc.fps, now);
 
         void *dec_data;
         size_t len;
@@ -197,8 +213,18 @@ static void *decompress_j2k_worker(void *args) {
         // Destroy the img object that was fetched from the J2K sdk
         CHECK_OK(cmpto_j2k_dec_img_destroy(img), "Unable to to return processed image", NOOP);
 
-        // Push into the queue before fetching the next frame
-        s->decompressed_frames.push({buffer, len});
+        {
+            std::lock_guard<std::mutex> lk(s->lock);
+            if (s->decompressed_frames.size() >= MAX_DECODED_QUEUE_LEN) {
+                free(s->decompressed_frames.front().data);
+                s->decompressed_frames.pop();
+                if (s->uncollected_dropped++ % 10 == 0) {
+                    log_msg(LOG_LEVEL_WARNING, "%sDecoded frames not collected, some (%llu) dropped.\n",
+                            MOD_NAME, s->uncollected_dropped);
+                }
+            }
+            s->decompressed_frames.push({buffer, len, tag.frame_seq});
+        }
     }
 
     return nullptr;
@@ -283,10 +309,21 @@ static struct {
         {R12L, CMPTO_444_U12_MSB16LE_P012, rg48_to_r12l},
 };
 
+static void clear_decompressed_frames(struct state_decompress_j2k *s)
+{
+        lock_guard<mutex> lk(s->lock);
+        while (!s->decompressed_frames.empty()) {
+                free(s->decompressed_frames.front().data);
+                s->decompressed_frames.pop();
+        }
+}
+
 static int j2k_decompress_reconfigure(void *state, struct video_desc desc,
                 int rshift, int gshift, int bshift, int pitch, codec_t out_codec)
 {
         struct state_decompress_j2k *s = (struct state_decompress_j2k *) state;
+
+        clear_decompressed_frames(s);
 
         if (out_codec == VIDEO_CODEC_NONE) { // probe format
                 s->out_codec = VIDEO_CODEC_NONE;
@@ -444,11 +481,7 @@ static void j2k_decompress_done(void *state)
         cmpto_j2k_dec_cfg_destroy(s->settings);
         cmpto_j2k_dec_ctx_destroy(s->decoder);
 
-        while (s->decompressed_frames.size() > 0) {
-                auto decoded = s->decompressed_frames.front();
-                s->decompressed_frames.pop();
-                free(decoded.first);
-        }
+        clear_decompressed_frames(s);
 
         delete s;
 }
@@ -479,13 +512,12 @@ static const struct decode_from_to *j2k_decompress_get_decoders() {
         return ret;
 }
 
-static decompress_status j2k_decompress_empty_push(void *state, unsigned char *compressed, unsigned int compressed_len, codec_t *internal_codec) {
+static decompress_status j2k_decompress_empty_push(void *state, unsigned char *compressed, unsigned int compressed_len, uint32_t frame_seq, codec_t *internal_codec) {
         auto s = static_cast<state_decompress_j2k *>(state);
         struct cmpto_j2k_dec_img *img;
-        pair<char *, size_t> decoded;
         void *tmp;
         void *custom_data;
-        StageLatencyStats::clock::time_point pushed_at;
+        image_tag tag{};
 
         // Sent a notice saying there needs to be a reconfiguration completed if the video codecs don't match.
         if (s->out_codec == VIDEO_CODEC_NONE || stream_bit_depth_changed(s, compressed, compressed_len)) {
@@ -505,10 +537,11 @@ static decompress_status j2k_decompress_empty_push(void *state, unsigned char *c
         // Create the J2K img object
         CHECK_OK(cmpto_j2k_dec_img_create(s->decoder, &img), "Could not create frame", goto error);
 
-        CHECK_OK(cmpto_j2k_dec_img_allocate_custom_data(img, sizeof pushed_at, &custom_data),
+        CHECK_OK(cmpto_j2k_dec_img_allocate_custom_data(img, sizeof tag, &custom_data),
                         "Error allocating custom data", cmpto_j2k_dec_img_destroy(img); goto error);
-        pushed_at = StageLatencyStats::clock::now();
-        memcpy(custom_data, &pushed_at, sizeof pushed_at);
+        tag.pushed_at = StageLatencyStats::clock::now();
+        tag.frame_seq = frame_seq;
+        memcpy(custom_data, &tag, sizeof tag);
 
         // Allocate a temporary buffer, copy in the compressed buffer, and align it with the 
         // settings the J2K decoder expects.
@@ -530,13 +563,13 @@ error:
         return DECODER_ERROR;
 }
 
-static void j2k_decompress_empty_pop(void *state, decompress_status *status, struct video_frame *display_frame, int tile_index) {
+static void j2k_decompress_empty_pop(void *state, decompress_status *status, struct video_frame *display_frame, int tile_index, uint32_t frame_seq) {
         auto s = static_cast<state_decompress_j2k*>(state);
         
         // Fetch the log for the decompressed frames queue
         unique_lock<mutex> lk(s->lock);
         // Check if there is a frame waiting for us
-        if (s->decompressed_frames.empty()) {
+        if (s->decompressed_frames.empty() || s->decompressed_frames.front().frame_seq != frame_seq) {
                 *status = DECODER_NO_FRAME;
                 return;
         }
@@ -545,21 +578,37 @@ static void j2k_decompress_empty_pop(void *state, decompress_status *status, str
         s->decompressed_frames.pop();
         lk.unlock();
 
+        if (display_frame == nullptr) {
+                free(decoded.data);
+                *status = DECODER_NO_FRAME;
+                return;
+        }
+
         size_t linesize = vc_get_linesize(s->desc.width, s->out_codec);
         size_t frame_size = linesize * s->desc.height;
         // Perform some validation of the frame.
-        if ((decoded.second + 3) / 4 * 4 != frame_size) { // for "RGBA with non-standard shift" (search) it would be (frame_size - 1)
-                LOG(LOG_LEVEL_WARNING) << MOD_NAME << "Incorrect decoded size (" << frame_size << " vs. " << decoded.second << ")\n";
+        if ((decoded.len + 3) / 4 * 4 != frame_size) { // for "RGBA with non-standard shift" (search) it would be (frame_size - 1)
+                LOG(LOG_LEVEL_WARNING) << MOD_NAME << "Incorrect decoded size (" << frame_size << " vs. " << decoded.len << ")\n";
         }
         
         // Copy the decompressed frame into the display frame.
         for (size_t i = 0; i < s->desc.height; ++i) {
-                memcpy(vf_get_tile(display_frame, tile_index)->data + i * s->pitch, decoded.first + i * linesize, min(linesize, decoded.second - min(decoded.second, i * linesize)));
+                memcpy(vf_get_tile(display_frame, tile_index)->data + i * s->pitch, decoded.data + i * linesize, min(linesize, decoded.len - min(decoded.len, i * linesize)));
         }
 
-        free(decoded.first);
+        free(decoded.data);
         // Respond by saying that a tile has been written to the frame.
         *status = DECODER_GOT_FRAME;
+}
+
+static bool j2k_decompress_empty_peek(void *state, uint32_t *frame_seq) {
+        auto s = static_cast<state_decompress_j2k *>(state);
+        lock_guard<mutex> lk(s->lock);
+        if (s->decompressed_frames.empty()) {
+                return false;
+        }
+        *frame_seq = s->decompressed_frames.front().frame_seq;
+        return true;
 }
 
 static const struct video_decompress_info j2k_decompress_info = {
@@ -570,7 +619,8 @@ static const struct video_decompress_info j2k_decompress_info = {
         j2k_decompress_done,
         j2k_decompress_get_decoders,
         j2k_decompress_empty_push,
-        j2k_decompress_empty_pop
+        j2k_decompress_empty_pop,
+        j2k_decompress_empty_peek
 };
 
 REGISTER_MODULE(j2k, &j2k_decompress_info, LIBRARY_CLASS_VIDEO_DECOMPRESS, VIDEO_DECOMPRESS_ABI_VERSION);
