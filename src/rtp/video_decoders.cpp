@@ -151,6 +151,7 @@
 #define FRAMEBUFFER_NOT_READY(decoder) (decoder->frame == NULL && decoder->out_codec != VIDEO_CODEC_END)
 
 #define VIDEO_DECODER_THREAD_COUNT 8
+constexpr unsigned int MISSING_SUBSTREAM_WARN_FRAMES = 3;
 
 using namespace std;
 using namespace std::string_literals;
@@ -221,7 +222,8 @@ struct reported_statistics_cumul {
         }
         long long int last_buffer_number = -1; ///< last received buffer ID
         chrono::steady_clock::time_point t_last = chrono::steady_clock::now();
-        unsigned long int displayed = 0, dropped = 0, corrupted = 0, missing = 0;
+        unsigned long int displayed = 0, corrupted = 0, missing = 0;
+        atomic_ulong dropped = 0; ///< also counted by the receive thread for frames that never reach FEC
         atomic_ulong fec_ok = 0, fec_corrected = 0, fec_nok = 0;
         void print() {
                 ostringstream fec;
@@ -296,6 +298,7 @@ struct frame_msg {
         unsigned long long int received_pkts_cum, expected_pkts_cum;
         struct reported_statistics_cumul &stats;
         bool is_corrupted = false;
+        bool truncated = false; ///< a packet ran past the end of its tile
         bool is_displayed = false;
         bool requeued = false; ///< already triggered a reconfigure and was put back in the FEC queue
         steady_clock::time_point queued_time{}; ///< when pushed to the FEC or decompress queue
@@ -394,6 +397,7 @@ struct state_video_decoder
         bool             reconfiguration_in_progress = false;
 #endif
         struct reported_statistics_cumul stats = {}; ///< stats to be reported through control socket
+        unsigned int consecutive_missing_substream = 0; ///< receive thread only
 
         StageLatencyStats playout_stats{"Video playout buffer stats"};
         StageLatencyStats rebuild_stats{"Video packet rebuild stats"};
@@ -576,6 +580,14 @@ static void *fec_thread(void *args) {
                                         if(decoder->decoder_type == EXTERNAL_DECODER && !decoder->accepts_corrupted_frame) {
                                                 goto cleanup;
                                         }
+                                }
+                        }
+                        if (data->truncated) {
+                                debug_msg("Frame has a packet past the end of its tile.%s\n",
+                                                decoder->decoder_type == EXTERNAL_DECODER && !decoder->accepts_corrupted_frame ? " Dropped." : "");
+                                data->is_corrupted = true;
+                                if(decoder->decoder_type == EXTERNAL_DECODER && !decoder->accepts_corrupted_frame) {
+                                        goto cleanup;
                                 }
                         }
                 }
@@ -1924,7 +1936,7 @@ FecData getFecData(rtp_packet& pckt);
 bool checkDecryption(state_video_decoder* decoder, rtp_packet& pckt);
 void buildFrame(const std::vector<PacketData>& packetDataVec, UIntPair block, bool decrypt, openssl_mode cryptoMode,
                 state_video_decoder* decoder, unsigned int packetType, video_frame* frame,
-                map<int, int>* fecPacketData, openssl_decrypt* decryption);
+                map<int, int>* fecPacketData, std::atomic<bool>* truncated, openssl_decrypt* decryption);
 
 /**
  *  @brief A function for getting the FEC data from the packet. This is done
@@ -1986,7 +1998,7 @@ bool checkDecryption(state_video_decoder* decoder, rtp_packet& pckt) {
  */
 void buildFrame(const std::vector<PacketData>& packetDataVec, UIntPair block, bool decrypt, openssl_mode cryptoMode,
                 state_video_decoder* decoder, unsigned int packetType, video_frame* frame,
-                map<int, int>* fecPacketData, openssl_decrypt* decryption)
+                map<int, int>* fecPacketData, std::atomic<bool>* truncated, openssl_decrypt* decryption)
 {
     int prints = 0;
 
@@ -2105,10 +2117,13 @@ void buildFrame(const std::vector<PacketData>& packetDataVec, UIntPair block, bo
                                         "Well this should not happened. Expect troubles pretty soon.\n");
                     }
                     prints++;
+                    *truncated = true;
                     len = packetData.position < tileLength ? tileLength - packetData.position : 0;
                 }
 
                 if (len > 0 && packetData.data) {
+                    // Simply copy the available memory into the frame. Meaningful processing will
+                    // be completed on the data further on
                     memcpy(frame->tiles[packetData.substream].data + packetData.position, (unsigned char*) packetData.data, len);
                     // Only copied bytes are recorded, otherwise FEC treats discarded data as received
                     std::lock_guard<std::mutex> stateLock(decoder->lock);
@@ -2152,6 +2167,7 @@ bool decode_video_frame(std::unique_ptr<BufferFrame> bufferFrame, vcodec_state* 
     // allocated buffers when we have compressed data. But in case of FEC, there
     // is just the FEC buffer present, so we point to it instead of copying
     unique_ptr<map<int, int>[]> fecPacketData(new map<int, int>[maxSubstreams]);
+    std::atomic<bool> truncated{false};
 
     FecData fecData = {};
 
@@ -2322,6 +2338,7 @@ bool decode_video_frame(std::unique_ptr<BufferFrame> bufferFrame, vcodec_state* 
         largestSubstream = std::max<unsigned int>(largestSubstream, substream);
         // Each substream (eg. 3D eye) is compressed separately, so buffer lengths differ
         if (substream < static_cast<unsigned int>(maxSubstreams)) {
+            // The buffer length is in the 3rd element of the header
             substreamBufferLength[substream] = ntohl(header[2]);
             bufferNum[substream] = bufferNumber;
         }
@@ -2433,9 +2450,13 @@ bool decode_video_frame(std::unique_ptr<BufferFrame> bufferFrame, vcodec_state* 
     else {
         for(int i = 0; i < maxSubstreams; i++) {
             if (substreamBufferLength[i] == 0) {
-                LOG_ONCE(LOG_LEVEL_WARNING, to_fourcc('U', 'M', 'S', 'S'), MOD_NAME "Dropping frames missing a substream (expected "
-                        + std::to_string(maxSubstreams) + "). If this persists, did you set the -M option?\n");
+                // A receiver joining mid-frame sees one frame with only the last substream
+                if (++decoder->consecutive_missing_substream == MISSING_SUBSTREAM_WARN_FRAMES) {
+                    LOG(LOG_LEVEL_WARNING) << MOD_NAME << "Dropping frames missing a substream (expected "
+                            << maxSubstreams << "). If this persists, did you set the -M option?\n";
+                }
                 LOG(LOG_LEVEL_VERBOSE) << MOD_NAME << "No packets received for substream " << i << ", dropping frame\n";
+                decoder->stats.dropped += 1;
                 ret = false;
                 goto cleanup;
             }
@@ -2443,16 +2464,17 @@ bool decode_video_frame(std::unique_ptr<BufferFrame> bufferFrame, vcodec_state* 
             frame->tiles[i].data_len = substreamBufferLength[i];
         }
     }
+    decoder->consecutive_missing_substream = 0;
 
     threadPool.Start();
     for(UIntPair block : packetBlocks) {
         // Use lambda to construct function to pass into thread
-        std::function<void(struct openssl_decrypt*)> job = [block, videoPackets, cryptoMode, decoder, packetType, frame, &fecPacketData, decrypt]
+        std::function<void(struct openssl_decrypt*)> job = [block, videoPackets, cryptoMode, decoder, packetType, frame, &fecPacketData, &truncated, decrypt]
         // Our thread pools allow per thread resources to be sent, so send encryption block
         (struct openssl_decrypt* decryption) 
         {
             // Build frame
-            buildFrame(videoPackets, block, decrypt, cryptoMode, decoder, packetType, frame, fecPacketData.get(), decryption);
+            buildFrame(videoPackets, block, decrypt, cryptoMode, decoder, packetType, frame, fecPacketData.get(), &truncated, decryption);
         };
         threadPool.QueueJob(job);
     }
@@ -2498,6 +2520,7 @@ bool decode_video_frame(std::unique_ptr<BufferFrame> bufferFrame, vcodec_state* 
         unique_ptr <frame_msg> fec_msg (new frame_msg(decoder->control, decoder->stats));
         fec_msg->buffer_num = std::move(bufferNum);
         fec_msg->recv_frame = frame;
+        fec_msg->truncated = truncated.load();
         frame = NULL;
         fec_msg->recv_frame->fec_params = fec_desc(fec::fec_type_from_pt(packetType), fecData.k, fecData.m, fecData.c, fecData.seed);
         fec_msg->recv_frame->ssrc = ssrc;
