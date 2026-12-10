@@ -142,7 +142,7 @@ typedef  void (*decompress_done_t)(void *);
  * @param state Decoder state
  * @param compressed A pointer to the compressed data
  * @param compressed_len The length of the compressed data
- * @param frame_seq Buffer number of the frame, returned by peek once decoded
+ * @param frame_seq Sequence number shared by every tile of a frame, returned by peek once decoded
 */
 typedef decompress_status (*decompress_async_push_t)(void *state, unsigned char *compressed, unsigned int compressed_len, uint32_t frame_seq, codec_t* internal_codec);
 
@@ -151,14 +151,14 @@ typedef decompress_status (*decompress_async_push_t)(void *state, unsigned char 
  * @param state Decoder state
  * @param status The decompression status
  * @param video_frame The frame to write the decompressed items into, or NULL to discard it
- * @param frame_seq Only pop if the next frame has this buffer number, as returned by peek
+ * @param frame_seq Only pop if the next frame has this sequence number, as returned by peek
 */
 typedef void (*decompress_async_pop_t)(void *state, decompress_status *status, struct video_frame *display_frame, int tile_index, uint32_t frame_seq);
 
 /**
  * Decompress Async peek, required by modules implementing push and pop
  * @param state Decoder state
- * @param frame_seq Buffer number of the next frame pop would return
+ * @param frame_seq Sequence number of the next frame pop would return
  * @return whether a decoded frame is waiting
 */
 typedef bool (*decompress_async_peek_t)(void *state, uint32_t *frame_seq);

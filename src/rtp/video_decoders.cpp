@@ -395,6 +395,7 @@ struct state_video_decoder
         bool             reconfiguration_in_progress = false;
 #endif
         struct reported_statistics_cumul stats = {}; ///< stats to be reported through control socket
+        uint32_t async_frame_seq = 0; ///< decompress thread only
 
         StageLatencyStats playout_stats{"Video playout buffer stats"};
         StageLatencyStats rebuild_stats{"Video packet rebuild stats"};
@@ -609,6 +610,7 @@ struct decompress_data {
         decompress_status ret = DECODER_NO_FRAME;
         unsigned char *out;
         codec_t internal_codec; // set only if probing (ret == DECODER_GOT_CODEC)
+        uint32_t frame_seq; ///< async only, shared by every tile of a frame
 };
 
 static void *decompress_worker(void *data)
@@ -644,7 +646,7 @@ static void *decompress_worker_async_push(void *data)
         d->ret = decompress_frame_async_push(decoder->decompress_state.at(d->pos),
                                              (unsigned char *) d->compressed->tiles[d->pos].data,
                                              d->compressed->tiles[d->pos].data_len,
-                                             static_cast<uint32_t>(d->buffer_num),
+                                             d->frame_seq,
                                              &d->internal_codec);
         return d;
 }
@@ -734,11 +736,13 @@ static void prepare_decompress_data_async(state_video_decoder* decoder,
                                           vector<decompress_data>* data,
                                           int tile_count) {
     
+    // Assigned here rather than taken from the packet headers, so it exists even if a tile was lost
+    uint32_t frame_seq = decoder->async_frame_seq++;
     for (int pos = 0; pos < tile_count; ++pos) {
             (*data)[pos].decoder = decoder;
             (*data)[pos].pos = pos;
             (*data)[pos].compressed = msg->nofec_frame;
-            (*data)[pos].buffer_num = msg->buffer_num[pos];
+            (*data)[pos].frame_seq = frame_seq;
     }
 }
 
@@ -926,11 +930,10 @@ static long long get_force_putf_timeout() {
     return static_cast<long long>(unit_evaluate_dbl(drop_policy->second.c_str(), true) * NS_IN_SEC);
 }
 
-/// Signed distance from b to a in buffer numbers, which wrap at BUFNUM_BITS
-static int32_t buffer_num_diff(uint32_t a, uint32_t b)
+/// Signed distance from b to a, correct across the uint32_t wrap
+static int32_t frame_seq_diff(uint32_t a, uint32_t b)
 {
-    constexpr unsigned shift = 32 - BUFNUM_BITS;
-    return static_cast<int32_t>((a - b) << shift) >> shift;
+    return static_cast<int32_t>(a - b);
 }
 
 /**
@@ -963,7 +966,7 @@ static bool async_collect_frame(state_video_decoder* decoder) {
 
         // Check what the "newest" frame is from the decoder buffers
         uint32_t newest = *std::max_element(heads.begin(), heads.end(),
-                [](uint32_t a, uint32_t b) { return buffer_num_diff(a, b) < 0; });
+                [](uint32_t a, uint32_t b) { return frame_seq_diff(a, b) < 0; });
         bool paired = true;
         for (int i = 0; i < tile_count; i++) {
             if (heads[i] != newest) {
@@ -977,7 +980,7 @@ static bool async_collect_frame(state_video_decoder* decoder) {
         // because otherwise output will be out of sync.
         if (!paired) {
             LOG_ONCE(LOG_LEVEL_WARNING, to_fourcc('U', 'R', 'S', 'Y'), MOD_NAME "Discarding frames to keep substreams in sync.\n");
-            LOG(LOG_LEVEL_VERBOSE) << MOD_NAME << "Discarded decoded tiles older than buffer " << newest << "\n";
+            LOG(LOG_LEVEL_VERBOSE) << MOD_NAME << "Discarded decoded tiles older than frame " << newest << "\n";
             continue;
         }
 

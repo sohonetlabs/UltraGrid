@@ -181,12 +181,15 @@ static void *decompress_j2k_worker(void *args) {
         void *custom_data;
         size_t custom_data_size;
         image_tag tag{};
-        if (cmpto_j2k_dec_img_get_custom_data(img, &custom_data, &custom_data_size) == CMPTO_OK
-                && custom_data_size == sizeof tag) {
-            memcpy(&tag, custom_data, sizeof tag);
-            auto now = StageLatencyStats::clock::now();
-            s->decode_stats.record(now - tag.pushed_at, s->desc.fps, now);
+        if (cmpto_j2k_dec_img_get_custom_data(img, &custom_data, &custom_data_size) != CMPTO_OK
+                || custom_data_size != sizeof tag) {
+            log_msg(LOG_LEVEL_ERROR, "%sDecoded image has no frame tag, dropping it\n", MOD_NAME);
+            CHECK_OK(cmpto_j2k_dec_img_destroy(img), "Unable to to return processed image", NOOP);
+            continue;
         }
+        memcpy(&tag, custom_data, sizeof tag);
+        auto now = StageLatencyStats::clock::now();
+        s->decode_stats.record(now - tag.pushed_at, s->desc.fps, now);
 
         void *dec_data;
         size_t len;

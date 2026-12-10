@@ -48,6 +48,7 @@
 #include "video_codec.h"
 #include "video_decompress.h"
 #include "lib_common.h"
+#include "utils/macros.h"
 
 #define DECOMPRESS_MAGIC 0xdff34f21u
 
@@ -279,7 +280,11 @@ void decompress_frame_async_pop(
 /** @copydoc decompress_async_peek_t */
 bool decompress_frame_async_peek(struct state_decompress *s, uint32_t *frame_seq)
 {
-        return s->functions->peek != nullptr && s->functions->peek(s->state, frame_seq);
+        if (s->functions->peek == nullptr) {
+                LOG_ONCE(LOG_LEVEL_ERROR, to_fourcc('D', 'N', 'P', 'K'), "[decompress] Async decompressor has no peek, frames cannot be collected\n");
+                return false;
+        }
+        return s->functions->peek(s->state, frame_seq);
 }
 
 /** @copydoc decompress_get_property_t */
