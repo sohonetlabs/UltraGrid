@@ -5,9 +5,13 @@
 #include <cppunit/config/SourcePrefix.h>
 #include <cstdint>
 #include <cstdlib>
+#include <vector>
 
 #include "frame_scheduler_test.hpp"
+#include "rtp/pbuf.h"
+#include "tv.h"
 #include "utils/frame_scheduler.hpp"
+#include "utils/media_schedule.h"
 #include "utils/media_time.h"
 
 CPPUNIT_TEST_SUITE_REGISTRATION( frame_scheduler_test );
@@ -46,6 +50,26 @@ FrameScheduler::Decision run(FrameScheduler &scheduler, int64_t frame, int64_t n
 FrameScheduler::Decision run(FrameScheduler &scheduler, int64_t frame, int64_t now)
 {
         return run(scheduler, frame, now, now);
+}
+
+/// A one-packet audio frame carrying the capture-time marker; pbuf takes ownership
+rtp_packet *marked_audio_packet(uint32_t ts, uint16_t seq)
+{
+        auto *pkt = static_cast<rtp_packet *>(calloc(1, sizeof(rtp_packet) + MEDIA_TIME_EXTN_BYTES));
+        pkt->extn = reinterpret_cast<unsigned char *>(pkt + 1);
+        media_time_write_marker(pkt->extn + 4);
+        pkt->extn_type = MEDIA_TIME_EXTN_TYPE;
+        pkt->extn_len = MEDIA_TIME_EXTN_WORDS;
+        pkt->ts = ts;
+        pkt->seq = seq;
+        pkt->m = 1;
+        return pkt;
+}
+
+int record_decoded_ts(struct coded_data *cdata, void *decoded, struct pbuf_stats *)
+{
+        static_cast<std::vector<uint32_t> *>(decoded)->push_back(cdata->data->ts);
+        return 1;
 }
 
 } // namespace
@@ -318,6 +342,51 @@ frame_scheduler_test::test_decode_jitter_does_not_step()
         CPPUNIT_ASSERT_EQUAL(uint64_t{0}, stats.steps);
         CPPUNIT_ASSERT_EQUAL(uint64_t{0}, stats.late_drops);
         CPPUNIT_ASSERT_EQUAL(uint64_t{1}, stats.anchors);
+}
+
+void
+frame_scheduler_test::test_stall_does_not_step()
+{
+        // A sender encoder stall delays a run of frames by more than a frame, but not past their lead
+        const int64_t stall = 60'000'000;
+        FrameScheduler scheduler(DEPTH);
+        for (int64_t k = 0; k < 500; ++k) {
+                int64_t ready = decoded(k) + (k >= 100 && k < 112 ? stall : 0);
+                FrameScheduler::Decision d = run(scheduler, k, ready);
+                CPPUNIT_ASSERT(d.hand_off);
+                CPPUNIT_ASSERT(d.anchored == FrameScheduler::Anchor::NONE || k == 0);
+        }
+        FrameScheduler::Stats stats = scheduler.take_stats();
+        CPPUNIT_ASSERT_EQUAL(uint64_t{0}, stats.steps);
+        CPPUNIT_ASSERT_EQUAL(uint64_t{0}, stats.late_drops);
+}
+
+void
+frame_scheduler_test::test_pbuf_skips_audio_behind_step()
+{
+        const int64_t ms = 1'000'000;
+        const uint32_t newer = media_time_to_rtp90k(FT);
+        // Polled between the two deadlines, then late enough that both have passed in one poll
+        for (const std::vector<int64_t> &polls_ms : { std::vector<int64_t>{ 300, 1000 }, std::vector<int64_t>{ 1000 } }) {
+                const int64_t now = media_time_raw_now_ns();
+                struct pbuf *buf = pbuf_init(nullptr);
+                media_schedule_publish(0, now + 600 * ms, FT);
+                pbuf_insert(buf, marked_audio_packet(0, 1));
+                // The video schedule steps 400 ms earlier, so newer audio is due before the queued audio
+                media_schedule_publish(0, now + 200 * ms, FT);
+                pbuf_insert(buf, marked_audio_packet(newer, 2));
+
+                std::vector<uint32_t> decoded;
+                const time_ns_t start = get_time_in_ns();
+                for (int64_t poll : polls_ms) {
+                        while (pbuf_decode(buf, start + poll * ms, record_decoded_ts, &decoded)) {
+                        }
+                }
+                pbuf_destroy(buf);
+                media_schedule_clear();
+
+                CPPUNIT_ASSERT(decoded == std::vector<uint32_t>({ newer }));
+        }
 }
 
 void

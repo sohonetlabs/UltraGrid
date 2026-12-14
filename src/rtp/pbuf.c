@@ -90,6 +90,7 @@ struct pbuf_node {
         int mbit;               /* determines if mbit of frame had been seen */
         uint32_t magic;         /* For debugging                         */
         bool completed;
+        bool scheduled;         /* Playout time is from the video schedule */
 };
 
 struct pbuf {
@@ -293,6 +294,7 @@ static struct pbuf_node *create_new_pnode(rtp_packet * pkt, const struct pbuf *p
                 if (media_time_has_marker(pkt->extn, pkt->extn_type, pkt->extn_len)
                                 && media_schedule_audio_due(pkt->ts, now_raw, &due_raw)) {
                         tmp->playout_time = tmp->arrival_time + (due_raw - now_raw) + offset_ms * 1000000LL;
+                        tmp->scheduled = true;
                 }
                 tmp->deletion_time = tmp->playout_time + playout_delay_us * 1000;
 
@@ -548,6 +550,20 @@ int pbuf_is_empty(struct pbuf *playout_buf)
                 return FALSE;
 }
 
+/**
+ * When the video schedule steps earlier, or first starts, audio queued before it is due after audio
+ * that arrives after it. Playing both would overfill the device buffer, so the older audio is dropped.
+ */
+static bool overtaken_by_schedule_step(const struct pbuf_node *frame)
+{
+        for (const struct pbuf_node *nxt = frame->nxt; nxt != NULL; nxt = nxt->nxt) {
+                if (nxt->scheduled && nxt->playout_time < frame->playout_time) {
+                        return true;
+                }
+        }
+        return false;
+}
+
 int
 pbuf_decode(struct pbuf *playout_buf, time_ns_t curr_time,
                              decode_frame_t decode_func, void *data)
@@ -564,7 +580,11 @@ pbuf_decode(struct pbuf *playout_buf, time_ns_t curr_time,
                 if (!curr->decoded 
                                 && curr_time > curr->playout_time
                    ) {
-                        if (frame_complete(curr)) {
+                        if (overtaken_by_schedule_step(curr)) {
+                                log_msg(LOG_LEVEL_VERBOSE, MOD_NAME "Skipped audio left behind by a schedule step (RTP TS=%u)\n",
+                                                curr->rtp_timestamp);
+                                curr->decoded = 1;
+                        } else if (frame_complete(curr)) {
                                 struct pbuf_stats stats = { playout_buf->received_pkts_cum,
                                         playout_buf->expected_pkts_cum };
                                 int ret = decode_func(curr->cdata, data, &stats);

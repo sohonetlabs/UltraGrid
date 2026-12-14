@@ -1130,7 +1130,7 @@ static const char *anchor_name(FrameScheduler::Anchor anchor) {
     case FrameScheduler::Anchor::FRAME_RATE: return "frame rate changed";
     case FrameScheduler::Anchor::TIMESTAMP_JUMP: return "sender timestamps jumped";
     case FrameScheduler::Anchor::LATE_FRAMES: return "frames consistently late";
-    case FrameScheduler::Anchor::LATENCY_STEP: return "receive latency changed";
+    case FrameScheduler::Anchor::LATENCY_STEP: return "frames held longer than needed";
     }
     return "unknown";
 }

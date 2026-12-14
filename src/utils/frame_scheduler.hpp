@@ -20,7 +20,8 @@
 /**
  * Maps the sender's capture clock onto the receiver's raw clock, so each frame is handed off a
  * fixed time after capture. The mapping is kept so that the latest-decoded frames of each window,
- * bar a few outliers, are handed off `depth` frame times after they were decoded.
+ * bar a few outliers, are handed off `depth` frame times after they were decoded: stepped down to
+ * that when the lead is over a frame too long, slewed towards it otherwise.
  * Times are in ns. Not thread-safe; owned by the display thread.
  */
 class FrameScheduler {
@@ -185,9 +186,9 @@ private:
                 if (!enough) {
                         return 0;
                 }
-                // Decode completion jitters by tens of ms, so only an anchor taken during a startup backlog or a
-                // lasting path change is off by more than a frame
-                if (std::llabs(error) > frame_time) {
+                // Only excess lead, from an anchor taken during a startup backlog, is stepped off. A shortfall is
+                // slewed: a sender or decoder stall shortens lead briefly, and frames that do go late re-anchor
+                if (error < -frame_time) {
                         correction = 0;
                         stats.steps += 1;
                         return error;
