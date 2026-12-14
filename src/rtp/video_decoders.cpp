@@ -853,9 +853,9 @@ static void *decompress_thread(void *args) {
                             // Each eye's decoder drops on its own when full, so drop for every eye together;
                             // only push adds in-flight frames, so room can't vanish before the push
                             if (!async_all_have_room(decoder, tile_count)) {
+                                    // Same text as the J2K decoder's own drop warning, which the log collector parses
                                     if (decoder->async_full_drops++ % 10 == 0) {
-                                            LOG(LOG_LEVEL_WARNING) << MOD_NAME << "Decoder full, some frames ("
-                                                    << decoder->async_full_drops << ") dropped.\n";
+                                            log_msg(LOG_LEVEL_WARNING, "[J2K dec] Some frames (%llu) dropped.\n", decoder->async_full_drops);
                                     }
                                     goto skip_frame;
                             }
