@@ -21,6 +21,7 @@ class frame_scheduler_test : public CPPUNIT_NS::TestFixture
   CPPUNIT_TEST( test_drift_is_tracked );
   CPPUNIT_TEST( test_late_anchor_steps_earlier );
   CPPUNIT_TEST( test_small_latency_change_slews );
+  CPPUNIT_TEST( test_decode_jitter_does_not_step );
   CPPUNIT_TEST( test_frame_timestamps_lookup );
   CPPUNIT_TEST_SUITE_END();
 
@@ -43,6 +44,7 @@ public:
   void test_drift_is_tracked();
   void test_late_anchor_steps_earlier();
   void test_small_latency_change_slews();
+  void test_decode_jitter_does_not_step();
   void test_frame_timestamps_lookup();
 };
 

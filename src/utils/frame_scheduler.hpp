@@ -170,8 +170,9 @@ private:
                 int64_t error = depth * frame_time - window_min;
                 window_start = ready_ns;
                 window_min = std::numeric_limits<int64_t>::max();
-                // An anchor taken during a startup backlog or a lasting path change is off by far more than drift
-                if (std::llabs(error) > frame_time / 2) {
+                // Decode completion jitters by tens of ms, so only an anchor taken during a startup backlog or a
+                // lasting path change is off by more than a frame
+                if (std::llabs(error) > frame_time) {
                         correction = 0;
                         stats.steps += 1;
                         return error;

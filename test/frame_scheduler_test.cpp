@@ -289,11 +289,11 @@ frame_scheduler_test::test_late_anchor_steps_earlier()
 void
 frame_scheduler_test::test_small_latency_change_slews()
 {
-        // Below half a frame, so the schedule slews rather than steps
-        const int64_t extra = 10'000'000;
+        // Below a frame, so the schedule slews rather than steps
+        const int64_t extra = 30'000'000;
         FrameScheduler scheduler(DEPTH);
         int64_t last_lead = 0;
-        for (int64_t k = 0; k < 5000; ++k) {
+        for (int64_t k = 0; k < 10000; ++k) {
                 int64_t ready = decoded(k) + (k >= 10 ? extra : 0);
                 FrameScheduler::Decision d = run(scheduler, k, ready);
                 CPPUNIT_ASSERT(d.hand_off);
@@ -304,6 +304,20 @@ frame_scheduler_test::test_small_latency_change_slews()
         CPPUNIT_ASSERT_EQUAL(uint64_t{0}, stats.steps);
         CPPUNIT_ASSERT_EQUAL(uint64_t{0}, stats.late_drops);
         CPPUNIT_ASSERT(std::llabs(last_lead - DEPTH * FT) < 1'000'000);
+}
+
+void
+frame_scheduler_test::test_decode_jitter_does_not_step()
+{
+        FrameScheduler scheduler(DEPTH);
+        for (int64_t k = 0; k < 3000; ++k) {
+                int64_t ready = decoded(k) + (k % 37 == 0 ? 30'000'000 : 0);
+                CPPUNIT_ASSERT(run(scheduler, k, ready).hand_off);
+        }
+        FrameScheduler::Stats stats = scheduler.take_stats();
+        CPPUNIT_ASSERT_EQUAL(uint64_t{0}, stats.steps);
+        CPPUNIT_ASSERT_EQUAL(uint64_t{0}, stats.late_drops);
+        CPPUNIT_ASSERT_EQUAL(uint64_t{1}, stats.anchors);
 }
 
 void
