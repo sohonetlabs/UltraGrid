@@ -245,12 +245,12 @@ static const struct decode_from_to *dxt_glsl_decompress_get_decoders() {
 
 // This module is synchronous only, so the async API must never be called. If it is,
 // report "no frame" rather than leave the result undefined.
-static decompress_status dxt_glsl_decompress_empty_push(void *state, unsigned char *compressed, unsigned int compressed_len, codec_t* internal_codec) {
+static decompress_status dxt_glsl_decompress_empty_push(void *state, unsigned char *compressed, unsigned int compressed_len, uint32_t frame_seq, codec_t* internal_codec) {
     log_msg(LOG_LEVEL_ERROR, "This decompression module does not support asynchronously processing video frames\n");
     return DECODER_NO_FRAME;
 }
 
-static void dxt_glsl_decompress_empty_pop(void *state, decompress_status *status, struct video_frame *display_frame, int tile_index) {
+static void dxt_glsl_decompress_empty_pop(void *state, decompress_status *status, struct video_frame *display_frame, int tile_index, uint32_t frame_seq) {
     log_msg(LOG_LEVEL_ERROR, "This decompression module does not support asynchronously processing video frames\n");
     *status = DECODER_NO_FRAME;
 }
