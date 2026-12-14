@@ -252,6 +252,9 @@ start:
                         "get cstream", HANDLE_ERROR_COMPRESS_POP);
 
         struct video_frame *out = vf_alloc_desc(*desc);
+        if (len == sizeof(struct video_desc) + sizeof(shared_ptr<video_frame>) + VF_METADATA_SIZE) {
+                vf_restore_metadata(out, (char *) desc + sizeof(struct video_desc) + sizeof(shared_ptr<video_frame>));
+        }
         out->tiles[0].data_len = size;
         out->tiles[0].data = (char *) malloc(size);
         memcpy(out->tiles[0].data, ptr, size);
@@ -456,11 +459,12 @@ static void j2k_compress_push(struct module *state, std::shared_ptr<video_frame>
          */
         CHECK_OK(cmpto_j2k_enc_img_allocate_custom_data(
                                 img,
-                                sizeof(struct video_desc) + sizeof(shared_ptr<video_frame>),
+                                sizeof(struct video_desc) + sizeof(shared_ptr<video_frame>) + VF_METADATA_SIZE,
                                 &udata),
                         "Allocate custom image data",
                         HANDLE_ERROR_COMPRESS_PUSH);
         memcpy(udata, &s->compressed_desc, sizeof(s->compressed_desc));
+        vf_store_metadata(tx.get(), (char *) udata + sizeof(struct video_desc) + sizeof(shared_ptr<video_frame>));
 
         ref = (shared_ptr<video_frame> *)(void *)((char *) udata + sizeof(struct video_desc));
         new (ref) shared_ptr<video_frame>(get_copy(s, tx.get()));

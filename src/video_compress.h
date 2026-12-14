@@ -68,7 +68,7 @@
 
 #include "types.h"
 
-#define VIDEO_COMPRESS_ABI_VERSION 8
+#define VIDEO_COMPRESS_ABI_VERSION 9
 
 #ifdef __cplusplus
 extern "C" {

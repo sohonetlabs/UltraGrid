@@ -38,7 +38,7 @@
 #ifndef CAPTURE_FILTER_H_
 #define CAPTURE_FILTER_H_
 
-#define CAPTURE_FILTER_ABI_VERSION 2
+#define CAPTURE_FILTER_ABI_VERSION 3
 
 #ifdef __cplusplus
 extern "C" {

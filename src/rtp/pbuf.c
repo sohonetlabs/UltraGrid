@@ -67,6 +67,8 @@
 #include "tv.h"
 #include "utils/color_out.h"
 #include "utils/macros.h"
+#include "utils/media_schedule.h"
+#include "utils/media_time.h"
 
 #define PBUF_MAGIC	0xcafebabe
 
@@ -274,8 +276,10 @@ static void add_coded_unit(struct pbuf_node *node, rtp_packet * pkt)
         }
 }
 
-static struct pbuf_node *create_new_pnode(rtp_packet * pkt, long long playout_delay_us)
+static struct pbuf_node *create_new_pnode(rtp_packet * pkt, const struct pbuf *playout_buf)
 {
+        int offset_ms = playout_buf->offset_ms ? *playout_buf->offset_ms : 0;
+        long long playout_delay_us = playout_buf->playout_delay_us + 1000LL * offset_ms;
         struct pbuf_node *tmp = calloc(1, sizeof(struct pbuf_node));
         if (tmp != NULL) {
                 tmp->magic = PBUF_MAGIC;
@@ -284,6 +288,12 @@ static struct pbuf_node *create_new_pnode(rtp_packet * pkt, long long playout_de
                 tmp->playout_time =
                         tmp->arrival_time = get_time_in_ns();
                 tmp->playout_time += playout_delay_us * 1000;
+                int64_t now_raw = media_time_raw_now_ns();
+                int64_t due_raw = 0;
+                if (media_time_has_marker(pkt->extn, pkt->extn_type, pkt->extn_len)
+                                && media_schedule_audio_due(pkt->ts, now_raw, &due_raw)) {
+                        tmp->playout_time = tmp->arrival_time + (due_raw - now_raw) + offset_ms * 1000000LL;
+                }
                 tmp->deletion_time = tmp->playout_time + playout_delay_us * 1000;
 
                 tmp->cdata = (struct coded_data *) malloc(sizeof(struct coded_data));
@@ -410,7 +420,7 @@ void pbuf_insert(struct pbuf *playout_buf, rtp_packet * pkt)
 
         if (playout_buf->frst == NULL && playout_buf->last == NULL) {
                 /* playout buffer is empty - add new frame */
-                playout_buf->frst = create_new_pnode(pkt, playout_buf->playout_delay_us + 1000 * (playout_buf->offset_ms ? *playout_buf->offset_ms : 0));
+                playout_buf->frst = create_new_pnode(pkt, playout_buf);
                 playout_buf->last = playout_buf->frst;
                 return;
         }
@@ -425,7 +435,7 @@ void pbuf_insert(struct pbuf *playout_buf, rtp_packet * pkt)
         } else {
                 if (playout_buf->last->rtp_timestamp < pkt->ts) {
                         /* Packet belongs to a new frame... */
-                        tmp = create_new_pnode(pkt, playout_buf->playout_delay_us + 1000 * (playout_buf->offset_ms ? *playout_buf->offset_ms : 0));
+                        tmp = create_new_pnode(pkt, playout_buf);
                         playout_buf->last->nxt = tmp;
                         playout_buf->last->completed = true;
                         tmp->prv = playout_buf->last;

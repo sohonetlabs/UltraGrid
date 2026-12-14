@@ -43,7 +43,7 @@ extern "C" {
 
 struct module;
 
-#define AUDIO_CAPTURE_ABI_VERSION 4
+#define AUDIO_CAPTURE_ABI_VERSION 5
 
 struct audio_capture_info {
         void (*probe)(struct device_info **available_devices, int *count);

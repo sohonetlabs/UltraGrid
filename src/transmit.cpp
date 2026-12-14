@@ -84,6 +84,7 @@
 #include "video_codec.h"
 #include "compat/platform_time.h"
 #include "threadpool.hpp"
+#include "utils/media_time.h"
 #include "utils/utility.hpp"
 
 #include <algorithm>
@@ -130,12 +131,13 @@ static uint32_t format_interl_fps_hdr_row(enum interlacing_t interlacing, double
 
 static void
 tx_send_base(struct tx *tx, struct video_frame *frame, struct rtp *rtpSession,
-                uint32_t ts, int send_m,
+                uint32_t ts, bool capture_ts, int send_m,
                 unsigned int substream,
                 int fragment_offset);
 
 void audio_tx_send_channel_segments(struct tx* tx, struct rtp *rtp_session, const audio_frame2 * buffer,
-                                    int channel, size_t segmentOffset, uint32_t segmentCount, int pt, uint32_t timestamp);
+                                    int channel, size_t segmentOffset, uint32_t segmentCount, int pt, uint32_t timestamp,
+                                    bool capture_ts);
 
 
 static bool set_fec(struct tx *tx, const char *fec);
@@ -285,6 +287,8 @@ struct PacketInfo {
     bool sendM;
     // The timestamp to attach to the packet.
     uint32_t timestamp;
+    // Whether the timestamp is a capture time, marked with a header extension
+    bool captureTs;
     // A pointer to the head of the total block of data being sent
     char* data;
     // The length of the total block of data being sent
@@ -622,7 +626,8 @@ tx_send(struct tx *tx, struct video_frame *frame, struct rtp *rtp_session)
         assert(!frame->fragment || frame->tile_count); // multiple tile are not currently supported for fragmented send
         fec_check_messages(tx);
 
-        ts = get_local_mediatime();
+        const bool capture_ts = frame->capture_ns != 0;
+        ts = capture_ts ? media_time_to_rtp90k(frame->capture_ns) : get_local_mediatime();
         if(frame->fragment &&
                         tx->last_frame_fragment_id == frame->frame_fragment_id) {
                 ts = tx->last_ts;
@@ -643,7 +648,7 @@ tx_send(struct tx *tx, struct video_frame *frame, struct rtp *rtp_session)
                 if(frame->fragment)
                         fragment_offset = vf_get_tile(frame, i)->offset;
 
-                tx_send_base(tx, frame, rtp_session, ts, last,
+                tx_send_base(tx, frame, rtp_session, ts, capture_ts, last,
                                 i, fragment_offset);
         }
         tx->buffer++;
@@ -721,7 +726,7 @@ tx_send_tile(struct tx *tx, struct video_frame *frame, int pos, struct rtp *rtp_
                 last = TRUE;
         if(frame->fragment)
                 fragment_offset = vf_get_tile(frame, pos)->offset;
-        tx_send_base(tx, frame, rtp_session, ts, last, pos,
+        tx_send_base(tx, frame, rtp_session, ts, false, last, pos,
                         fragment_offset);
         tx->buffer ++;
 }
@@ -1071,7 +1076,7 @@ uint64_t calculateFrameTarget(struct tx* tx, struct video_frame* frame) {
 
 
 static void tx_send_base(struct tx *tx, struct video_frame *frame, struct rtp *rtpSession,
-                                  uint32_t ts, int send_m, unsigned int substream, int fragment_offset)
+                                  uint32_t ts, bool capture_ts, int send_m, unsigned int substream, int fragment_offset)
 {
         if (!rtp_has_receiver(rtpSession)) {
                 return;
@@ -1092,6 +1097,9 @@ static void tx_send_base(struct tx *tx, struct video_frame *frame, struct rtp *r
 
         // Calculate the length of the header in bytes
         int headersLen = (rtp_is_ipv6(rtpSession) ? 40 : 20) + 8 + 12; // IP hdr size + UDP hdr size + RTP hdr size
+        if (capture_ts) {
+                headersLen += MEDIA_TIME_EXTN_BYTES;
+        }
 
         assert(tx->magic == TRANSMIT_MAGIC);
 
@@ -1165,6 +1173,7 @@ static void tx_send_base(struct tx *tx, struct video_frame *frame, struct rtp *r
         packetInfo.data = (char*) tile->data;
         packetInfo.dataLen = tile->data_len;
         packetInfo.timestamp = ts;
+        packetInfo.captureTs = capture_ts;
         packetInfo.fragmentOffset = fragment_offset;
         packetInfo.packetType = packetType;
         packetInfo.payloadHeaderSize = frame->fec_params.type != FEC_NONE ? sizeof(fec_payload_hdr_t) : sizeof(video_payload_hdr_t);
@@ -1260,6 +1269,11 @@ void tx_send_packets(struct tx *tx, struct rtp *rtpSession, const std::vector<in
     // Set up the variables we will use to send the packets
     size_t pos = initialPos;
     int m = 0;
+    unsigned char marker[4 * MEDIA_TIME_EXTN_WORDS];
+    media_time_write_marker(marker);
+    char *extn = packetInfo.captureTs ? reinterpret_cast<char *>(marker) : nullptr;
+    const uint16_t extnLen = packetInfo.captureTs ? MEDIA_TIME_EXTN_WORDS : 0;
+    const uint16_t extnType = packetInfo.captureTs ? MEDIA_TIME_EXTN_TYPE : 0;
     // Calculate how many duplicates should be sent
     int multCount = tx->fec_scheme == FEC_MULT ? tx->mult_count : 1;
 
@@ -1319,7 +1333,7 @@ void tx_send_packets(struct tx *tx, struct rtp *rtpSession, const std::vector<in
                 // Send the packet
                 rtp_send_data_hdr(rtpSession, packetInfo.timestamp, packetInfo.packetType, m, 0, 0,
                                   (char *) rtpHeaderPacket.get(), rtpHeaderLen * sizeof(uint32_t),
-                                  data, dataLen, 0, 0, 0);
+                                  data, dataLen, extn, extnLen, extnType);
             }
         }
 
@@ -1600,7 +1614,7 @@ void audio_tx_send(struct tx* tx, struct rtp *rtp_session, const audio_frame2 * 
  * @param pt             The pt
  * @param timestamp      The timestamp for sending out the packets
  */
-void audio_tx_send_channel_segments(struct tx* tx, struct rtp *rtp_session, const audio_frame2 * buffer, int channel, size_t segmentOffset, uint32_t segmentCount, int pt, uint32_t timestamp) {
+void audio_tx_send_channel_segments(struct tx* tx, struct rtp *rtp_session, const audio_frame2 * buffer, int channel, size_t segmentOffset, uint32_t segmentCount, int pt, uint32_t timestamp, bool capture_ts) {
     unsigned m = 0u;
 #ifdef HAVE_LINUX
     struct timespec start, stop;
@@ -1618,6 +1632,15 @@ void audio_tx_send_channel_segments(struct tx* tx, struct rtp *rtp_session, cons
     const char* chan_data = buffer->get_data(channel);
     uint32_t rtp_hdr[100];
     unsigned int pos = segmentOffset * fec_symbol_size;
+
+    unsigned char marker[4 * MEDIA_TIME_EXTN_WORDS];
+    media_time_write_marker(marker);
+    char *extn = capture_ts ? reinterpret_cast<char *>(marker) : nullptr;
+    const uint16_t extn_len = capture_ts ? MEDIA_TIME_EXTN_WORDS : 0;
+    const uint16_t extn_type = capture_ts ? MEDIA_TIME_EXTN_TYPE : 0;
+    if (capture_ts) {
+        hdrs_len += MEDIA_TIME_EXTN_BYTES;
+    }
 
     hdrs_len += (sizeof(fec_payload_hdr_t));
     rtp_hdr_len = sizeof(fec_payload_hdr_t);
@@ -1688,7 +1711,7 @@ void audio_tx_send_channel_segments(struct tx* tx, struct rtp *rtp_session, cons
                               0,        /* contributing sources length */
                               (char *) rtp_hdr, rtp_hdr_len,
                               const_cast<char *>(data), data_len,
-                              0, 0, 0);
+                              extn, extn_len, extn_type);
             // If the expectation is that this is being used in a lossy network it is important
             // that this packet arrive, so send it twice.
             if(m == 1) {
@@ -1696,7 +1719,7 @@ void audio_tx_send_channel_segments(struct tx* tx, struct rtp *rtp_session, cons
                                   0,        /* contributing sources length */
                                   (char *) rtp_hdr, rtp_hdr_len,
                                   const_cast<char *>(data), data_len,
-                                  0, 0, 0);
+                                  extn, extn_len, extn_type);
             }
 
             if (pos < buffer->get_data_len(channel)) {
@@ -1753,10 +1776,10 @@ void audio_fec_tx_send(struct tx* tx, struct rtp *rtp_session, const audio_frame
     }
 
     int pt = fec_pt_from_fec_type(TX_MEDIA_AUDIO, buffer->get_fec_params(0).type, tx->encryption); /* PT set for audio in our packet format */
-    uint32_t timestamp;
     fec_check_messages(tx);
 
-    timestamp = get_local_mediatime();
+    const bool capture_ts = buffer->get_capture_ns() != 0;
+    const uint32_t timestamp = capture_ts ? media_time_to_rtp90k(buffer->get_capture_ns()) : get_local_mediatime();
 
     unsigned int fecMultFactor = buffer->get_fec_params(0).mult;
     unsigned int fecKSize = buffer->get_fec_params(0).k;
@@ -1780,7 +1803,7 @@ void audio_fec_tx_send(struct tx* tx, struct rtp *rtp_session, const audio_frame
     for (unsigned int segment = 0; segment < segmentCount; segment += fecMultFactor) {
         for (int channel = 0; channel < buffer->get_channel_count(); channel++)
         {
-            audio_tx_send_channel_segments(tx, rtp_session, buffer, channel, segment, fecMultFactor, pt, timestamp);
+            audio_tx_send_channel_segments(tx, rtp_session, buffer, channel, segment, fecMultFactor, pt, timestamp, capture_ts);
             if (frameTarget != 0) {
                 wait_until_packet_target(start + packetDuration * ++packetIndex, packetDuration);
             }

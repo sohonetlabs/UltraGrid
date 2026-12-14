@@ -38,7 +38,7 @@
 #ifndef AUDIO_FILTER_H_
 #define AUDIO_FILTER_H_
 
-#define AUDIO_FILTER_ABI_VERSION 2
+#define AUDIO_FILTER_ABI_VERSION 3
 
 #ifdef __cplusplus
 extern "C" {

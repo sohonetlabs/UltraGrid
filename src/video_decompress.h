@@ -39,7 +39,7 @@
  *
  */
 
-#define VIDEO_DECOMPRESS_ABI_VERSION 7
+#define VIDEO_DECOMPRESS_ABI_VERSION 8
 
 /**
  * @defgroup video_decompress Video Decompress

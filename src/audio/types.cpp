@@ -89,7 +89,8 @@ audio_frame2::audio_frame2() :
 audio_frame2::audio_frame2(const struct audio_frame *old) :
                 bps(old ? old->bps : 0), sample_rate(old ? old->sample_rate : 0),
                 channels(old ? old->ch_count : 0),
-                codec(old ? AC_PCM : AC_NONE), duration(0.0)
+                codec(old ? AC_PCM : AC_NONE), duration(0.0),
+                capture_ns(old ? old->capture_ns : 0)
 {
         if (old) {
                 for (int i = 0; i < old->ch_count; i++) {
@@ -121,6 +122,7 @@ void audio_frame2::init(int nr_channels, audio_codec_t c, int b, int sr)
         codec = c;
         sample_rate = sr;
         duration = 0.0;
+        capture_ns = 0;
 }
 
 void audio_frame2::append(audio_frame2 const &src)
@@ -195,6 +197,7 @@ void audio_frame2::reset()
                 channels[i].len = 0;
         }
         duration = 0.0;
+        capture_ns = 0;
 }
 
 int audio_frame2::get_bps() const
@@ -283,6 +286,16 @@ void audio_frame2::set_duration(double new_duration)
         duration = new_duration;
 }
 
+int64_t audio_frame2::get_capture_ns() const
+{
+        return capture_ns;
+}
+
+void audio_frame2::set_capture_ns(int64_t new_capture_ns)
+{
+        capture_ns = new_capture_ns;
+}
+
 void audio_frame2::set_fec_params(int channel, fec_desc const &fec_params)
 {
         channels[channel].fec_params = fec_params;
@@ -292,6 +305,7 @@ audio_frame2 audio_frame2::copy_with_bps_change(audio_frame2 const &frame, int n
 {
         audio_frame2 ret;
         ret.init(frame.get_channel_count(), frame.get_codec(), new_bps, frame.get_sample_rate());
+        ret.capture_ns = frame.capture_ns;
 
         for (size_t i = 0; i < ret.channels.size(); i++) {
                 ret.channels[i].len = frame.get_data_len(i) / frame.get_bps() * new_bps;

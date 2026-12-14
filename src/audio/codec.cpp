@@ -252,6 +252,10 @@ audio_frame2 audio_codec_compress(struct audio_codec_state *s, const audio_frame
         if (nonzero_channels == 0) {
                 return {};
         }
+        // Other codecs buffer samples, so their output doesn't start at the input's first sample
+        if (frame != nullptr && s->desc.codec == AC_PCM) {
+                res.set_capture_ns(frame->get_capture_ns());
+        }
         return res;
 }
 

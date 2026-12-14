@@ -288,6 +288,7 @@ struct video_frame {
         uint32_t timecode; ///< BCD timecode (hours, minutes, seconds, frame number)
         uint64_t compress_start; ///< in ms from epoch
         uint64_t compress_end; ///< in ms from epoch
+        int64_t capture_ns; ///< sender raw monotonic clock at capture, 0 if unknown
         unsigned int paused_play:1;
 #define VF_METADATA_END tile_count
 

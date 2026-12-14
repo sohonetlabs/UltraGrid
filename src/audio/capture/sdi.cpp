@@ -188,6 +188,9 @@ void sdi_capture_new_incoming_frame(void *state, struct audio_frame *frame)
                 s->audio_frame[FRAME_CAPTURE].data = static_cast<char *>(malloc(s->audio_frame[FRAME_CAPTURE].max_size));
         }
 
+        if (s->audio_frame[FRAME_CAPTURE].data_len == 0) {
+                s->audio_frame[FRAME_CAPTURE].capture_ns = frame->capture_ns;
+        }
         int len = frame->data_len;
         if (len + s->audio_frame[FRAME_CAPTURE].data_len > s->audio_frame[FRAME_CAPTURE].max_size) {
                 LOG(LOG_LEVEL_WARNING) << MOD_NAME << "Maximal audio buffer length " << s->buf_size_ms << " ms exceeded! Dropping "

@@ -171,6 +171,7 @@ COMMON_OBJS     = \
 		src/utils/hresult.o \
 		src/utils/jpeg_reader.o \
 		src/utils/list.o \
+		src/utils/media_schedule.o \
 		src/utils/misc.o \
 		src/utils/nat.o \
 		src/utils/net.o \
@@ -252,6 +253,7 @@ TEST_OBJS = $(COMMON_OBJS) \
 	    test/codec_conversions_test.o \
 	    test/ff_codec_conversions_test.o \
 	    test/frame_interval_stats_test.o \
+	    test/frame_scheduler_test.o \
 	    test/get_framerate_test.o \
 	    test/gpujpeg_test.o \
 	    test/libavcodec_test.o \
