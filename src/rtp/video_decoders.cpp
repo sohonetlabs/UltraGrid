@@ -1095,9 +1095,10 @@ static void notify_buffer_swapped(state_video_decoder* decoder) {
 }
 
 ADD_TO_PARAM("scheduled-output", "* scheduled-output=<frames>\n"
-             "  Hand each frame off <frames> frame times after the first frame's latency, spaced by the\n"
-             "  sender's capture timestamps, instead of as soon as it is decoded. Needs a capture-stamping\n"
-             "  sender and an async decompressor (J2K); other streams are displayed as soon as decoded.\n");
+             "  Hand each frame off <frames> frame times after it is decoded (the latest-decoded frames\n"
+             "  set the delay), spaced by the sender's capture timestamps, instead of as soon as it is\n"
+             "  decoded. Needs a capture-stamping sender and an async decompressor (J2K); other streams\n"
+             "  are displayed as soon as decoded.\n");
 
 /// Below the J2K decoded queue cap, which also holds frames waiting for the other 3D eye
 constexpr int MAX_SCHEDULED_DEPTH = 6;
@@ -1129,8 +1130,24 @@ static const char *anchor_name(FrameScheduler::Anchor anchor) {
     case FrameScheduler::Anchor::FRAME_RATE: return "frame rate changed";
     case FrameScheduler::Anchor::TIMESTAMP_JUMP: return "sender timestamps jumped";
     case FrameScheduler::Anchor::LATE_FRAMES: return "frames consistently late";
+    case FrameScheduler::Anchor::LATENCY_STEP: return "receive latency changed";
     }
     return "unknown";
+}
+
+/// When every tile of the collected frame had been decoded, or `fallback` if a decompressor can't tell
+static int64_t async_decoded_ns(state_video_decoder *decoder, int64_t fallback) {
+    int64_t decoded = 0;
+    for (unsigned pos = 0; pos < decoder->frame->tile_count; ++pos) {
+        int64_t tile_decoded = 0;
+        size_t len = sizeof tile_decoded;
+        if (!decompress_get_property(decoder->decompress_state.at(pos), DECOMPRESS_PROPERTY_ASYNC_POPPED_DECODED_NS,
+                                     &tile_decoded, &len) || tile_decoded == 0) {
+            return fallback;
+        }
+        decoded = std::max(decoded, tile_decoded);
+    }
+    return decoded;
 }
 
 /**
@@ -1150,10 +1167,13 @@ static bool wait_for_scheduled_slot(state_video_decoder *decoder, FrameScheduler
 
     int64_t frame_time = llround(NS_IN_SEC / fps);
     int64_t now = media_time_raw_now_ns();
-    FrameScheduler::Decision decision = scheduler.schedule(now, entry->rtp_ts, entry->ssrc, frame_time);
+    FrameScheduler::Decision decision = scheduler.schedule(now, async_decoded_ns(decoder, now), entry->rtp_ts,
+                                                           entry->ssrc, frame_time);
     if (decision.anchored != FrameScheduler::Anchor::NONE) {
-        LOG(LOG_LEVEL_INFO) << MOD_NAME << "Scheduled output anchored (" << anchor_name(decision.anchored)
-                << "): frames held " << depth << " x " << frame_time / 1000000.0 << " ms after the first one's decode.\n";
+        LOG(LOG_LEVEL_INFO) << MOD_NAME << "Scheduled output "
+                << (decision.anchored == FrameScheduler::Anchor::LATENCY_STEP ? "stepped" : "anchored")
+                << " (" << anchor_name(decision.anchored) << "): frames held " << depth << " x "
+                << frame_time / 1000000.0 << " ms after the latest one is decoded.\n";
     }
     if (auto ref = scheduler.reference()) {
         media_schedule_publish(ref->first, ref->second, frame_time);
@@ -1172,16 +1192,17 @@ static void report_scheduled_output(FrameScheduler &scheduler, int64_t *next_rep
     }
     *next_report = now + SCHEDULED_OUTPUT_REPORT_NS;
     FrameScheduler::Stats stats = scheduler.take_stats();
-    if (stats.slack_samples == 0) {
+    if (stats.lead_samples == 0) {
         return;
     }
     LOG(LOG_LEVEL_INFO) << MOD_NAME << "Scheduled output stats (10 s) - Frames: " << stats.frames
             << " / Late drops: " << stats.late_drops
             << " / Missing frames: " << stats.missing
             << " / Anchors: " << stats.anchors
-            << " / Min slack (ms): " << stats.min_slack_ns / 1000000.0
-            << " / Mean slack (ms): " << stats.slack_sum_ns / static_cast<double>(stats.slack_samples) / 1000000.0
-            << " / Max slack (ms): " << stats.max_slack_ns / 1000000.0
+            << " / Steps: " << stats.steps
+            << " / Min lead (ms): " << stats.min_lead_ns / 1000000.0
+            << " / Mean lead (ms): " << stats.lead_sum_ns / static_cast<double>(stats.lead_samples) / 1000000.0
+            << " / Max lead (ms): " << stats.max_lead_ns / 1000000.0
             << " / Drift (ms): " << stats.drift_ns / 1000000.0 << "\n";
 }
 

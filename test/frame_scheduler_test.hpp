@@ -19,6 +19,8 @@ class frame_scheduler_test : public CPPUNIT_NS::TestFixture
   CPPUNIT_TEST( test_timestamp_backwards_reanchors );
   CPPUNIT_TEST( test_frame_rate_change_reanchors );
   CPPUNIT_TEST( test_drift_is_tracked );
+  CPPUNIT_TEST( test_late_anchor_steps_earlier );
+  CPPUNIT_TEST( test_small_latency_change_slews );
   CPPUNIT_TEST( test_frame_timestamps_lookup );
   CPPUNIT_TEST_SUITE_END();
 
@@ -39,6 +41,8 @@ public:
   void test_timestamp_backwards_reanchors();
   void test_frame_rate_change_reanchors();
   void test_drift_is_tracked();
+  void test_late_anchor_steps_earlier();
+  void test_small_latency_change_slews();
   void test_frame_timestamps_lookup();
 };
 

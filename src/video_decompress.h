@@ -64,6 +64,8 @@ struct state_decompress;
 #define DECOMPRESS_PROPERTY_IS_ASYNC  2                         /* bool */
 /// Whether an async push would be accepted rather than dropped for being over the in-flight limit
 #define DECOMPRESS_PROPERTY_ASYNC_HAS_ROOM  3                   /* bool */
+/// media_time_raw_now_ns() when the frame last popped into a display frame finished decoding
+#define DECOMPRESS_PROPERTY_ASYNC_POPPED_DECODED_NS  4          /* int64_t */
 
 /**
  * initializes decompression and returns internal state

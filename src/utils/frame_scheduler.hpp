@@ -19,16 +19,18 @@
 
 /**
  * Maps the sender's capture clock onto the receiver's raw clock, so each frame is handed off a
- * fixed time after capture. Times are in ns. Not thread-safe; owned by the display thread.
+ * fixed time after capture. The mapping is kept so that the latest-decoded frame of each window
+ * is handed off `depth` frame times after it was decoded.
+ * Times are in ns. Not thread-safe; owned by the display thread.
  */
 class FrameScheduler {
 public:
-        enum class Anchor { NONE, FIRST_FRAME, NEW_SSRC, FRAME_RATE, TIMESTAMP_JUMP, LATE_FRAMES };
+        enum class Anchor { NONE, FIRST_FRAME, NEW_SSRC, FRAME_RATE, TIMESTAMP_JUMP, LATE_FRAMES, LATENCY_STEP };
 
         struct Decision {
                 bool hand_off;    ///< false: the frame is too late, drop it
                 int64_t due_ns;   ///< when to hand off, never before the time the frame was popped
-                Anchor anchored;  ///< why the schedule was (re)anchored on this frame, NONE if it wasn't
+                Anchor anchored;  ///< why the schedule was (re)anchored or stepped on this frame, NONE if it wasn't
         };
 
         struct Stats {
@@ -36,24 +38,30 @@ public:
                 uint64_t late_drops = 0;
                 uint64_t missing = 0;
                 uint64_t anchors = 0;
-                int64_t min_slack_ns = std::numeric_limits<int64_t>::max();
-                int64_t max_slack_ns = std::numeric_limits<int64_t>::min();
-                int64_t slack_sum_ns = 0;
-                uint64_t slack_samples = 0;
+                uint64_t steps = 0;
+                /// Lead is the time from a frame being decoded to its hand-off
+                int64_t min_lead_ns = std::numeric_limits<int64_t>::max();
+                int64_t max_lead_ns = std::numeric_limits<int64_t>::min();
+                int64_t lead_sum_ns = 0;
+                uint64_t lead_samples = 0;
                 int64_t drift_ns = 0; ///< total nudge applied, positive delays the schedule
         };
 
-        static constexpr int64_t DRIFT_WINDOW_NS = 10'000'000'000LL;
+        static constexpr int64_t LEAD_WINDOW_NS = 2'000'000'000LL;
         static constexpr int64_t MAX_DRIFT_PPM = 100;
         static constexpr int64_t TIMESTAMP_JUMP_NS = 1'000'000'000LL;
 
         explicit FrameScheduler(int depth_frames) : depth(depth_frames) {}
 
-        Decision schedule(int64_t now_ns, uint32_t rtp_ts, uint32_t ssrc, int64_t frame_time_ns)
+        /**
+         * @param now_ns   when the decoded frame was collected
+         * @param ready_ns when the frame finished decoding
+         */
+        Decision schedule(int64_t now_ns, int64_t ready_ns, uint32_t rtp_ts, uint32_t ssrc, int64_t frame_time_ns)
         {
-                Anchor reason = anchor_reason(now_ns, rtp_ts, ssrc, frame_time_ns);
+                Anchor reason = anchor_reason(ready_ns, rtp_ts, ssrc, frame_time_ns);
                 if (reason != Anchor::NONE) {
-                        return anchor(now_ns, rtp_ts, ssrc, frame_time_ns, reason);
+                        return anchor(now_ns, ready_ns, rtp_ts, ssrc, frame_time_ns, reason);
                 }
 
                 int64_t stamp_gap = media_time_rtp90k_delta_ns(rtp_ts, last_ts);
@@ -62,25 +70,28 @@ public:
                         stats.missing += skipped;
                 }
                 last_ts = rtp_ts;
-                last_now = now_ns;
+                last_ready = ready_ns;
 
-                int64_t due = due_ref + media_time_rtp90k_delta_ns(rtp_ts, ts_ref);
-                int64_t slack = due - now_ns;
-                record_slack(now_ns, slack);
-                due += drift_step();
+                int64_t due = due_ref + media_time_rtp90k_delta_ns(rtp_ts, ts_ref) + drift_step();
+                Anchor stepped = Anchor::NONE;
+                if (int64_t step = record_lead(ready_ns, due - ready_ns)) {
+                        due += step;
+                        stepped = Anchor::LATENCY_STEP;
+                        consecutive_late = 0;
+                }
                 ts_ref = rtp_ts;
                 due_ref = due;
 
-                if (slack < -frame_time / 2) {
+                if (due - now_ns < -frame_time / 2) {
                         if (++consecutive_late > depth) {
-                                return anchor(now_ns, rtp_ts, ssrc, frame_time_ns, Anchor::LATE_FRAMES);
+                                return anchor(now_ns, ready_ns, rtp_ts, ssrc, frame_time_ns, Anchor::LATE_FRAMES);
                         }
                         stats.late_drops += 1;
-                        return { false, now_ns, Anchor::NONE };
+                        return { false, now_ns, stepped };
                 }
                 consecutive_late = 0;
                 stats.frames += 1;
-                return { true, std::max(due, now_ns), Anchor::NONE };
+                return { true, std::max(due, now_ns), stepped };
         }
 
         /// The anchored mapping, valid until the next call to schedule()
@@ -102,7 +113,7 @@ public:
         }
 
 private:
-        Anchor anchor_reason(int64_t now_ns, uint32_t rtp_ts, uint32_t ssrc, int64_t frame_time_ns) const
+        Anchor anchor_reason(int64_t ready_ns, uint32_t rtp_ts, uint32_t ssrc, int64_t frame_time_ns) const
         {
                 if (!anchored) {
                         return Anchor::FIRST_FRAME;
@@ -114,49 +125,59 @@ private:
                         return Anchor::FRAME_RATE;
                 }
                 int64_t stamp_gap = media_time_rtp90k_delta_ns(rtp_ts, last_ts);
-                if (stamp_gap <= 0 || std::llabs(stamp_gap - (now_ns - last_now)) > TIMESTAMP_JUMP_NS) {
+                if (stamp_gap <= 0 || std::llabs(stamp_gap - (ready_ns - last_ready)) > TIMESTAMP_JUMP_NS) {
                         return Anchor::TIMESTAMP_JUMP;
                 }
                 return Anchor::NONE;
         }
 
-        Decision anchor(int64_t now_ns, uint32_t rtp_ts, uint32_t ssrc, int64_t frame_time_ns, Anchor reason)
+        Decision anchor(int64_t now_ns, int64_t ready_ns, uint32_t rtp_ts, uint32_t ssrc, int64_t frame_time_ns,
+                        Anchor reason)
         {
                 anchored = true;
                 frame_time = frame_time_ns;
                 last_ssrc = ssrc;
                 last_ts = ts_ref = rtp_ts;
-                last_now = now_ns;
-                due_ref = now_ns + depth * frame_time;
+                last_ready = ready_ns;
+                due_ref = ready_ns + depth * frame_time;
                 consecutive_late = 0;
-                window_start = now_ns;
+                window_start = ready_ns;
                 window_min = std::numeric_limits<int64_t>::max();
-                target_slack.reset();
                 correction = 0;
                 stats.anchors += 1;
                 stats.frames += 1;
-                record_slack(now_ns, due_ref - now_ns);
-                return { true, due_ref, reason };
+                // Left out of the window: its lead is the target by construction
+                record_lead_stats(due_ref - ready_ns);
+                return { true, std::max(due_ref, now_ns), reason };
         }
 
-        void record_slack(int64_t now_ns, int64_t slack)
+        void record_lead_stats(int64_t lead)
         {
-                stats.min_slack_ns = std::min(stats.min_slack_ns, slack);
-                stats.max_slack_ns = std::max(stats.max_slack_ns, slack);
-                stats.slack_sum_ns += slack;
-                stats.slack_samples += 1;
-                window_min = std::min(window_min, slack);
-                if (now_ns - window_start < DRIFT_WINDOW_NS) {
-                        return;
+                stats.min_lead_ns = std::min(stats.min_lead_ns, lead);
+                stats.max_lead_ns = std::max(stats.max_lead_ns, lead);
+                stats.lead_sum_ns += lead;
+                stats.lead_samples += 1;
+        }
+
+        /// @returns a step to apply to the schedule now, 0 if none
+        int64_t record_lead(int64_t ready_ns, int64_t lead)
+        {
+                record_lead_stats(lead);
+                window_min = std::min(window_min, lead);
+                if (ready_ns - window_start < LEAD_WINDOW_NS) {
+                        return 0;
                 }
-                // The first window's minimum is the target: it is where the path settled after anchoring
-                if (!target_slack) {
-                        target_slack = window_min;
-                } else {
-                        correction = *target_slack - window_min;
-                }
-                window_start = now_ns;
+                int64_t error = depth * frame_time - window_min;
+                window_start = ready_ns;
                 window_min = std::numeric_limits<int64_t>::max();
+                // An anchor taken during a startup backlog or a lasting path change is off by far more than drift
+                if (std::llabs(error) > frame_time / 2) {
+                        correction = 0;
+                        stats.steps += 1;
+                        return error;
+                }
+                correction = error;
+                return 0;
         }
 
         /// Spreads the correction over frames, at most MAX_DRIFT_PPM of each frame time
@@ -174,13 +195,12 @@ private:
         int64_t frame_time = 0;
         uint32_t last_ssrc = 0;
         uint32_t last_ts = 0;
-        int64_t last_now = 0;
+        int64_t last_ready = 0;
         uint32_t ts_ref = 0;
         int64_t due_ref = 0;
         int consecutive_late = 0;
         int64_t window_start = 0;
         int64_t window_min = std::numeric_limits<int64_t>::max();
-        std::optional<int64_t> target_slack;
         int64_t correction = 0;
         Stats stats;
 };

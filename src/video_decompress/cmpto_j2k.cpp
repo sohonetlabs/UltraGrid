@@ -50,6 +50,7 @@
 #include "debug.h"
 #include "host.h"
 #include "lib_common.h"
+#include "utils/media_time.h"
 #include "utils/misc.h"
 #include "video.h"
 #include "video_decompress.h"
@@ -80,6 +81,7 @@ struct decoded_frame {
         char *data;
         size_t len;
         uint32_t frame_seq;
+        int64_t decoded_ns;
 };
 
 /// Carried through the codec as image custom data
@@ -107,6 +109,7 @@ struct state_decompress_j2k {
 
         unsigned long long int dropped{}; ///< number of dropped frames because queue was full
         unsigned long long int uncollected_dropped{}; ///< guarded by lock
+        int64_t popped_decoded_ns{}; ///< guarded by lock
 
         StageLatencyStats decode_stats{"J2K decode stats", true};
 
@@ -224,7 +227,7 @@ static void *decompress_j2k_worker(void *args) {
                             MOD_NAME, s->uncollected_dropped);
                 }
             }
-            s->decompressed_frames.push({buffer, len, tag.frame_seq});
+            s->decompressed_frames.push({buffer, len, tag.frame_seq, media_time_raw_now_ns()});
         }
     }
 
@@ -477,6 +480,14 @@ static int j2k_decompress_get_property(void *state, int property, void *val, siz
                                 ret = true;
                         }
                         break;
+                case DECOMPRESS_PROPERTY_ASYNC_POPPED_DECODED_NS:
+                        if (*len >= sizeof(int64_t)) {
+                                lock_guard<mutex> lk(s->lock);
+                                *static_cast<int64_t *>(val) = s->popped_decoded_ns;
+                                *len = sizeof(int64_t);
+                                ret = true;
+                        }
+                        break;
                 default:
                         ret = false;
         }
@@ -601,6 +612,9 @@ static void j2k_decompress_empty_pop(void *state, decompress_status *status, str
         // If there us a frame waiting for us, pop it from the queue and release the lock.
         auto decoded = s->decompressed_frames.front();
         s->decompressed_frames.pop();
+        if (display_frame != nullptr) {
+                s->popped_decoded_ns = decoded.decoded_ns;
+        }
         lk.unlock();
 
         if (display_frame == nullptr) {
