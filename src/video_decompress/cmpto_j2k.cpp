@@ -66,8 +66,9 @@
 #include <utility>
 
 constexpr const int DEFAULT_TILE_LIMIT = 1;
-/// Bounds memory when the display stops collecting, e.g. while the other 3D eye is stalled
-constexpr const size_t MAX_DECODED_QUEUE_LEN = 8;
+/// Decoded frames kept beyond the in-flight window, which bounds memory while the other 3D eye is stalled.
+/// Smaller than the window, the faster eye would evict frames whose partners are still decoding.
+constexpr const unsigned int DECODED_QUEUE_HEADROOM = 3;
 /// maximal number of concurrently decompressed frames
 constexpr const int DEFAULT_MAX_IN_FRAMES = 4;
 constexpr const int64_t DEFAULT_MEM_LIMIT = 1000000000LL;
@@ -215,7 +216,7 @@ static void *decompress_j2k_worker(void *args) {
 
         {
             std::lock_guard<std::mutex> lk(s->lock);
-            if (s->decompressed_frames.size() >= MAX_DECODED_QUEUE_LEN) {
+            if (s->decompressed_frames.size() >= s->max_in_frames + 1 + DECODED_QUEUE_HEADROOM) {
                 free(s->decompressed_frames.front().data);
                 s->decompressed_frames.pop();
                 if (s->uncollected_dropped++ % 10 == 0) {
@@ -253,7 +254,12 @@ static void * j2k_decompress_init(void)
         }
 
         if (get_commandline_param("j2k-dec-encoder-queue")) {
-                encoder_in_frames = atoi(get_commandline_param("j2k-dec-encoder-queue"));
+                int queue = atoi(get_commandline_param("j2k-dec-encoder-queue"));
+                if (queue < 0) {
+                        LOG(LOG_LEVEL_ERROR) << MOD_NAME << "j2k-dec-encoder-queue must not be negative\n";
+                        return NULL;
+                }
+                encoder_in_frames = queue;
         }
 
         const auto *version = cmpto_j2k_dec_get_version();
@@ -446,7 +452,7 @@ static decompress_status j2k_decompress(void *, unsigned char *, unsigned char *
 
 static int j2k_decompress_get_property(void *state, int property, void *val, size_t *len)
 {
-        UNUSED(state);
+        auto s = static_cast<state_decompress_j2k *>(state);
         int ret = false;
 
         switch(property) {
@@ -463,6 +469,14 @@ static int j2k_decompress_get_property(void *state, int property, void *val, siz
                     ret = true;
                     break;
                 }
+                case DECOMPRESS_PROPERTY_ASYNC_HAS_ROOM:
+                        if (*len >= sizeof(bool)) {
+                                lock_guard<mutex> lk(s->lock);
+                                *static_cast<bool *>(val) = s->in_frames < s->max_in_frames + 1;
+                                *len = sizeof(bool);
+                                ret = true;
+                        }
+                        break;
                 default:
                         ret = false;
         }
@@ -524,8 +538,13 @@ static decompress_status j2k_decompress_empty_push(void *state, unsigned char *c
                 return j2k_probe_internal_codec(s->desc.color_spec, compressed, compressed_len, internal_codec);
         }
 
+        bool full;
+        {
+                lock_guard<mutex> lk(s->lock);
+                full = s->in_frames >= s->max_in_frames + 1;
+        }
         // Don't let there be too many frames being processed by the decoder at once.
-        if (s->in_frames >= s->max_in_frames + 1) {
+        if (full) {
                 // Only bother printing an error for every 10 frames this happens with.
                 if (s->dropped++ % 10 == 0) {
                         log_msg(LOG_LEVEL_WARNING, "[J2K dec] Some frames (%llu) dropped.\n", s->dropped);
@@ -550,15 +569,21 @@ static decompress_status j2k_decompress_empty_push(void *state, unsigned char *c
         CHECK_OK(cmpto_j2k_dec_img_set_cstream(img, tmp, compressed_len, &release_cstream),
                         "Error setting cstream", cmpto_j2k_dec_img_destroy(img); goto error);
 
-        // Submit the frame to the decoder.
-        CHECK_OK(cmpto_j2k_dec_img_decode(img, s->settings), "Decode image", cmpto_j2k_dec_img_destroy(img); goto error);
+        // Counted before submitting, as the worker may finish the frame before decode() returns
         {
                 lock_guard<mutex> lk(s->lock);
                 s->in_frames++;
         }
+        CHECK_OK(cmpto_j2k_dec_img_decode(img, s->settings), "Decode image", goto decode_failed);
 
         // Response saying that the frame has been "pushed".
         return DECODER_FRAME_PUSHED;
+decode_failed:
+        {
+                lock_guard<mutex> lk(s->lock);
+                s->in_frames--;
+        }
+        cmpto_j2k_dec_img_destroy(img);
 error:
         return DECODER_ERROR;
 }

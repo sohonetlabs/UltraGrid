@@ -396,6 +396,7 @@ struct state_video_decoder
 #endif
         struct reported_statistics_cumul stats = {}; ///< stats to be reported through control socket
         uint32_t async_frame_seq = 0; ///< decompress thread only
+        unsigned long long async_full_drops = 0; ///< decompress thread only
 
         StageLatencyStats playout_stats{"Video playout buffer stats"};
         StageLatencyStats rebuild_stats{"Video packet rebuild stats"};
@@ -651,6 +652,18 @@ static void *decompress_worker_async_push(void *data)
         return d;
 }
 
+static bool async_all_have_room(state_video_decoder *decoder, int tile_count) {
+    for (int pos = 0; pos < tile_count; ++pos) {
+        bool has_room = true;
+        size_t len = sizeof has_room;
+        decompress_get_property(decoder->decompress_state.at(pos), DECOMPRESS_PROPERTY_ASYNC_HAS_ROOM, &has_room, &len);
+        if (!has_room) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /**
  * A helper function for determining if a decompression module is asynchronous or not
 */
@@ -819,6 +832,15 @@ static void *decompress_thread(void *args) {
                         else {
                             // If we're running asynchronously then there is no need to allocate a buffer
                             // for the module to write into.
+                            // Each eye's decoder drops on its own when full, so drop for every eye together;
+                            // only push adds in-flight frames, so room can't vanish before the push
+                            if (!async_all_have_room(decoder, tile_count)) {
+                                    if (decoder->async_full_drops++ % 10 == 0) {
+                                            LOG(LOG_LEVEL_WARNING) << MOD_NAME << "Decoder full, some frames ("
+                                                    << decoder->async_full_drops << ") dropped.\n";
+                                    }
+                                    goto skip_frame;
+                            }
                             prepare_decompress_data_async(decoder, msg.get(), &data, tile_count);
                             for (int pos = 0; pos < tile_count; ++pos) {
                                     if (tile_count > 1) {
@@ -838,6 +860,7 @@ static void *decompress_thread(void *args) {
 
                         bool got_all_frames = true;
                         bool blacklisted = false;
+                        int pushed = 0;
                         for (int pos = 0; pos < tile_count; ++pos) {
                                 switch (data[pos].ret) {
                                 case DECODER_GOT_FRAME:
@@ -856,15 +879,15 @@ static void *decompress_thread(void *args) {
                                         break;
                                 case DECODER_FRAME_PUSHED:
                                         got_all_frames = false;
-                                        // The display thread collects async frames, so the frame buffer
-                                        // must not be marked as swapped here.
-                                        msg->is_displayed = true;
+                                        pushed++;
                                         break;
                                 default:
                                         got_all_frames = false;
                                         break;
                                 }
                         }
+                        // The display thread only shows frames that every substream decoded
+                        msg->is_displayed = pushed == tile_count;
                         if (!got_all_frames) {
                                 goto skip_frame;
                         }
