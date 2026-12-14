@@ -311,7 +311,7 @@ frame_scheduler_test::test_decode_jitter_does_not_step()
 {
         FrameScheduler scheduler(DEPTH);
         for (int64_t k = 0; k < 3000; ++k) {
-                int64_t ready = decoded(k) + (k % 37 == 0 ? 30'000'000 : 0);
+                int64_t ready = decoded(k) + (k % 37 == 0 ? 30'000'000 : 0) + (k == 500 ? 80'000'000 : 0);
                 CPPUNIT_ASSERT(run(scheduler, k, ready).hand_off);
         }
         FrameScheduler::Stats stats = scheduler.take_stats();

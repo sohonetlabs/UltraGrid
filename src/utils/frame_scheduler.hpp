@@ -19,8 +19,8 @@
 
 /**
  * Maps the sender's capture clock onto the receiver's raw clock, so each frame is handed off a
- * fixed time after capture. The mapping is kept so that the latest-decoded frame of each window
- * is handed off `depth` frame times after it was decoded.
+ * fixed time after capture. The mapping is kept so that the latest-decoded frames of each window,
+ * bar a few outliers, are handed off `depth` frame times after they were decoded.
  * Times are in ns. Not thread-safe; owned by the display thread.
  */
 class FrameScheduler {
@@ -48,6 +48,8 @@ public:
         };
 
         static constexpr int64_t LEAD_WINDOW_NS = 2'000'000'000LL;
+        /// Frames per window whose lead is ignored, so a one-off slow decode doesn't move the schedule
+        static constexpr size_t LEAD_OUTLIERS = 2;
         static constexpr int64_t MAX_DRIFT_PPM = 100;
         static constexpr int64_t TIMESTAMP_JUMP_NS = 1'000'000'000LL;
 
@@ -113,6 +115,13 @@ public:
         }
 
 private:
+        static std::array<int64_t, LEAD_OUTLIERS + 1> make_window_lowest()
+        {
+                std::array<int64_t, LEAD_OUTLIERS + 1> lowest{};
+                lowest.fill(std::numeric_limits<int64_t>::max());
+                return lowest;
+        }
+
         Anchor anchor_reason(int64_t ready_ns, uint32_t rtp_ts, uint32_t ssrc, int64_t frame_time_ns) const
         {
                 if (!anchored) {
@@ -141,8 +150,7 @@ private:
                 last_ready = ready_ns;
                 due_ref = ready_ns + depth * frame_time;
                 consecutive_late = 0;
-                window_start = ready_ns;
-                window_min = std::numeric_limits<int64_t>::max();
+                reset_window(ready_ns);
                 correction = 0;
                 stats.anchors += 1;
                 stats.frames += 1;
@@ -163,13 +171,20 @@ private:
         int64_t record_lead(int64_t ready_ns, int64_t lead)
         {
                 record_lead_stats(lead);
-                window_min = std::min(window_min, lead);
+                window_frames += 1;
+                if (lead < window_lowest.back()) {
+                        window_lowest.back() = lead;
+                        std::sort(window_lowest.begin(), window_lowest.end());
+                }
                 if (ready_ns - window_start < LEAD_WINDOW_NS) {
                         return 0;
                 }
-                int64_t error = depth * frame_time - window_min;
-                window_start = ready_ns;
-                window_min = std::numeric_limits<int64_t>::max();
+                bool enough = window_frames > LEAD_OUTLIERS;
+                int64_t error = depth * frame_time - window_lowest.back();
+                reset_window(ready_ns);
+                if (!enough) {
+                        return 0;
+                }
                 // Decode completion jitters by tens of ms, so only an anchor taken during a startup backlog or a
                 // lasting path change is off by more than a frame
                 if (std::llabs(error) > frame_time) {
@@ -179,6 +194,13 @@ private:
                 }
                 correction = error;
                 return 0;
+        }
+
+        void reset_window(int64_t ready_ns)
+        {
+                window_start = ready_ns;
+                window_frames = 0;
+                window_lowest.fill(std::numeric_limits<int64_t>::max());
         }
 
         /// Spreads the correction over frames, at most MAX_DRIFT_PPM of each frame time
@@ -201,7 +223,8 @@ private:
         int64_t due_ref = 0;
         int consecutive_late = 0;
         int64_t window_start = 0;
-        int64_t window_min = std::numeric_limits<int64_t>::max();
+        size_t window_frames = 0;
+        std::array<int64_t, LEAD_OUTLIERS + 1> window_lowest = make_window_lowest();
         int64_t correction = 0;
         Stats stats;
 };
