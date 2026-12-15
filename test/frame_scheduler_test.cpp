@@ -264,7 +264,8 @@ void
 frame_scheduler_test::test_drift_is_tracked()
 {
         const int64_t hour = 3600LL * 25;
-        for (int64_t ppm : { -50, 50 }) {
+        const int64_t ppm_max = 50;
+        for (int64_t ppm : { -ppm_max, ppm_max }) {
                 FrameScheduler scheduler(DEPTH);
                 int64_t last_lead = 0;
                 for (int64_t k = 0; k < hour; ++k) {
@@ -276,36 +277,33 @@ frame_scheduler_test::test_drift_is_tracked()
                 FrameScheduler::Stats stats = scheduler.take_stats();
                 CPPUNIT_ASSERT_EQUAL(uint64_t{0}, stats.late_drops);
                 CPPUNIT_ASSERT_EQUAL(uint64_t{1}, stats.anchors);
-                CPPUNIT_ASSERT_EQUAL(uint64_t{0}, stats.steps);
-                CPPUNIT_ASSERT(std::llabs(last_lead - DEPTH * FT) < 2'000'000);
+                // A window's worth of drift builds up before it is measured and slewed off
+                CPPUNIT_ASSERT(std::llabs(last_lead - DEPTH * FT) < 2 * FrameScheduler::LEAD_WINDOW_NS * ppm_max / 1'000'000);
         }
 }
 
 void
-frame_scheduler_test::test_late_anchor_steps_earlier()
+frame_scheduler_test::test_late_anchor_slews_earlier()
 {
         // The first frame is decoded during the decoder's warm-up, well behind the frames after it
         const int64_t warm_up = 400'000'000;
+        const int64_t windows = 3;
         FrameScheduler scheduler(DEPTH);
         CPPUNIT_ASSERT_EQUAL(slot(0) + warm_up, run(scheduler, 0, decoded(0) + warm_up).due_ns);
 
-        int64_t stepped_at = -1;
-        for (int64_t k = 1; k < 200; ++k) {
+        int64_t last_lead = 0;
+        for (int64_t k = 1; k < windows * FrameScheduler::LEAD_WINDOW_NS / FT; ++k) {
                 FrameScheduler::Decision d = run(scheduler, k, decoded(k));
                 CPPUNIT_ASSERT(d.hand_off);
-                if (d.anchored == FrameScheduler::Anchor::LATENCY_STEP) {
-                        stepped_at = k;
-                }
-                if (stepped_at != -1) {
-                        CPPUNIT_ASSERT_EQUAL(slot(k), d.due_ns);
-                }
+                CPPUNIT_ASSERT(d.anchored == FrameScheduler::Anchor::NONE);
+                last_lead = d.due_ns - decoded(k);
         }
-        // Within the first window, which starts at the anchor
-        CPPUNIT_ASSERT(stepped_at > 0);
-        CPPUNIT_ASSERT(decoded(stepped_at) - (decoded(0) + warm_up) < FrameScheduler::LEAD_WINDOW_NS + FT);
+        // Slewed from the end of the first window only
+        const int64_t max_slew = (windows - 1) * FrameScheduler::LEAD_WINDOW_NS * FrameScheduler::MAX_DRIFT_PPM / 1'000'000;
+        CPPUNIT_ASSERT(last_lead < DEPTH * FT + warm_up - max_slew / 2);
+        CPPUNIT_ASSERT(last_lead >= DEPTH * FT + warm_up - max_slew);
 
         FrameScheduler::Stats stats = scheduler.take_stats();
-        CPPUNIT_ASSERT_EQUAL(uint64_t{1}, stats.steps);
         CPPUNIT_ASSERT_EQUAL(uint64_t{1}, stats.anchors);
         CPPUNIT_ASSERT_EQUAL(uint64_t{0}, stats.late_drops);
 }
@@ -313,19 +311,17 @@ frame_scheduler_test::test_late_anchor_steps_earlier()
 void
 frame_scheduler_test::test_small_latency_change_slews()
 {
-        // Below a frame, so the schedule slews rather than steps
         const int64_t extra = 30'000'000;
         FrameScheduler scheduler(DEPTH);
         int64_t last_lead = 0;
-        for (int64_t k = 0; k < 10000; ++k) {
+        for (int64_t k = 0; k < 20000; ++k) {
                 int64_t ready = decoded(k) + (k >= 10 ? extra : 0);
                 FrameScheduler::Decision d = run(scheduler, k, ready);
                 CPPUNIT_ASSERT(d.hand_off);
-                CPPUNIT_ASSERT(d.anchored != FrameScheduler::Anchor::LATENCY_STEP);
+                CPPUNIT_ASSERT(d.anchored == FrameScheduler::Anchor::NONE || k == 0);
                 last_lead = d.due_ns - ready;
         }
         FrameScheduler::Stats stats = scheduler.take_stats();
-        CPPUNIT_ASSERT_EQUAL(uint64_t{0}, stats.steps);
         CPPUNIT_ASSERT_EQUAL(uint64_t{0}, stats.late_drops);
         CPPUNIT_ASSERT(std::llabs(last_lead - DEPTH * FT) < 1'000'000);
 }
@@ -339,7 +335,6 @@ frame_scheduler_test::test_decode_jitter_does_not_step()
                 CPPUNIT_ASSERT(run(scheduler, k, ready).hand_off);
         }
         FrameScheduler::Stats stats = scheduler.take_stats();
-        CPPUNIT_ASSERT_EQUAL(uint64_t{0}, stats.steps);
         CPPUNIT_ASSERT_EQUAL(uint64_t{0}, stats.late_drops);
         CPPUNIT_ASSERT_EQUAL(uint64_t{1}, stats.anchors);
 }
@@ -357,8 +352,33 @@ frame_scheduler_test::test_stall_does_not_step()
                 CPPUNIT_ASSERT(d.anchored == FrameScheduler::Anchor::NONE || k == 0);
         }
         FrameScheduler::Stats stats = scheduler.take_stats();
-        CPPUNIT_ASSERT_EQUAL(uint64_t{0}, stats.steps);
         CPPUNIT_ASSERT_EQUAL(uint64_t{0}, stats.late_drops);
+}
+
+void
+frame_scheduler_test::test_latency_swing_settles()
+{
+        // A sender encoder that falls behind on heavy content: 400 ms more latency over 4 s, recovered over 16 s
+        const int64_t cycle = 500;
+        const int64_t rise = 100;
+        const int64_t swing = 400'000'000;
+        auto extra = [&](int64_t k) {
+                int64_t phase = k % cycle;
+                return phase < rise ? swing * phase / rise : swing * (cycle - phase) / (cycle - rise);
+        };
+        FrameScheduler scheduler(DEPTH);
+        for (int64_t k = 0; k < cycle; ++k) {
+                run(scheduler, k, decoded(k) + extra(k));
+        }
+        scheduler.take_stats();
+
+        for (int64_t k = cycle; k < 20 * cycle; ++k) {
+                CPPUNIT_ASSERT(run(scheduler, k, decoded(k) + extra(k)).hand_off);
+        }
+        FrameScheduler::Stats stats = scheduler.take_stats();
+        CPPUNIT_ASSERT_EQUAL(uint64_t{0}, stats.late_drops);
+        CPPUNIT_ASSERT_EQUAL(uint64_t{0}, stats.anchors);
+        CPPUNIT_ASSERT(stats.min_lead_ns > 0);
 }
 
 void
@@ -372,7 +392,7 @@ frame_scheduler_test::test_pbuf_skips_audio_behind_step()
                 struct pbuf *buf = pbuf_init(nullptr);
                 media_schedule_publish(0, now + 600 * ms, FT);
                 pbuf_insert(buf, marked_audio_packet(0, 1));
-                // The video schedule steps 400 ms earlier, so newer audio is due before the queued audio
+                // The video schedule re-anchors 400 ms earlier, so newer audio is due before the queued audio
                 media_schedule_publish(0, now + 200 * ms, FT);
                 pbuf_insert(buf, marked_audio_packet(newer, 2));
 
@@ -401,7 +421,7 @@ frame_scheduler_test::test_frame_timestamps_lookup()
         CPPUNIT_ASSERT_EQUAL(SSRC, found->ssrc);
         CPPUNIT_ASSERT(!timestamps.find(6).has_value());
 
-        timestamps.record(5 + 64, 2000, SSRC);
+        timestamps.record(5 + FrameTimestamps::CAPACITY, 2000, SSRC);
         CPPUNIT_ASSERT(!timestamps.find(5).has_value());
-        CPPUNIT_ASSERT_EQUAL(uint32_t{2000}, timestamps.find(5 + 64)->rtp_ts);
+        CPPUNIT_ASSERT_EQUAL(uint32_t{2000}, timestamps.find(5 + FrameTimestamps::CAPACITY)->rtp_ts);
 }

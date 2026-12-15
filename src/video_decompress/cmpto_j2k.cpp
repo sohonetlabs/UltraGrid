@@ -61,6 +61,8 @@
 #include <cmpto_j2k_dec.h>
 
 #include <chrono>
+#include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <queue>
@@ -92,7 +94,7 @@ struct image_tag {
 
 struct state_decompress_j2k {
         state_decompress_j2k(unsigned int mif)
-                : max_in_frames(mif) {}
+                : max_in_frames(mif), max_decoded_frames(mif + 1 + DECODED_QUEUE_HEADROOM) {}
         cmpto_j2k_dec_ctx *decoder{};
         cmpto_j2k_dec_cfg *settings{};
 
@@ -106,6 +108,7 @@ struct state_decompress_j2k {
         pthread_t thread_id{};
         unsigned int max_in_frames; ///< maximal frames that can be "in progress"
         unsigned int in_frames{}; ///< actual number of decompressed frames
+        unsigned int max_decoded_frames; ///< guarded by lock
 
         unsigned long long int dropped{}; ///< number of dropped frames because queue was full
         unsigned long long int uncollected_dropped{}; ///< guarded by lock
@@ -219,7 +222,7 @@ static void *decompress_j2k_worker(void *args) {
 
         {
             std::lock_guard<std::mutex> lk(s->lock);
-            if (s->decompressed_frames.size() >= s->max_in_frames + 1 + DECODED_QUEUE_HEADROOM) {
+            if (s->decompressed_frames.size() >= s->max_decoded_frames) {
                 free(s->decompressed_frames.front().data);
                 s->decompressed_frames.pop();
                 if (s->uncollected_dropped++ % 10 == 0) {
@@ -327,12 +330,26 @@ static void clear_decompressed_frames(struct state_decompress_j2k *s)
         }
 }
 
+/// Scheduled output holds decoded frames until their slot, which can be most of a second behind a slow sender
+static unsigned int decoded_queue_headroom(double fps)
+{
+        const char *scheduled = get_commandline_param("scheduled-output");
+        if (scheduled == nullptr || atoi(scheduled) <= 0) {
+                return DECODED_QUEUE_HEADROOM;
+        }
+        return max(DECODED_QUEUE_HEADROOM, static_cast<unsigned int>(ceil(fps)));
+}
+
 static int j2k_decompress_reconfigure(void *state, struct video_desc desc,
                 int rshift, int gshift, int bshift, int pitch, codec_t out_codec)
 {
         struct state_decompress_j2k *s = (struct state_decompress_j2k *) state;
 
         clear_decompressed_frames(s);
+        {
+                lock_guard<mutex> lk(s->lock);
+                s->max_decoded_frames = s->max_in_frames + 1 + decoded_queue_headroom(desc.fps);
+        }
 
         if (out_codec == VIDEO_CODEC_NONE) { // probe format
                 s->out_codec = VIDEO_CODEC_NONE;

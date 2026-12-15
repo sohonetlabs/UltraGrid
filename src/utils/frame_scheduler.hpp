@@ -19,19 +19,18 @@
 
 /**
  * Maps the sender's capture clock onto the receiver's raw clock, so each frame is handed off a
- * fixed time after capture. The mapping is kept so that the latest-decoded frames of each window,
- * bar a few outliers, are handed off `depth` frame times after they were decoded: stepped down to
- * that when the lead is over a frame too long, slewed towards it otherwise.
+ * fixed time after capture. The mapping is slewed so that the latest-decoded frames of each window,
+ * bar a few outliers, are handed off `depth` frame times after they were decoded.
  * Times are in ns. Not thread-safe; owned by the display thread.
  */
 class FrameScheduler {
 public:
-        enum class Anchor { NONE, FIRST_FRAME, NEW_SSRC, FRAME_RATE, TIMESTAMP_JUMP, LATE_FRAMES, LATENCY_STEP };
+        enum class Anchor { NONE, FIRST_FRAME, NEW_SSRC, FRAME_RATE, TIMESTAMP_JUMP, LATE_FRAMES };
 
         struct Decision {
                 bool hand_off;    ///< false: the frame is too late, drop it
                 int64_t due_ns;   ///< when to hand off, never before the time the frame was popped
-                Anchor anchored;  ///< why the schedule was (re)anchored or stepped on this frame, NONE if it wasn't
+                Anchor anchored;  ///< why the schedule was (re)anchored on this frame, NONE if it wasn't
         };
 
         struct Stats {
@@ -39,7 +38,6 @@ public:
                 uint64_t late_drops = 0;
                 uint64_t missing = 0;
                 uint64_t anchors = 0;
-                uint64_t steps = 0;
                 /// Lead is the time from a frame being decoded to its hand-off
                 int64_t min_lead_ns = std::numeric_limits<int64_t>::max();
                 int64_t max_lead_ns = std::numeric_limits<int64_t>::min();
@@ -48,7 +46,8 @@ public:
                 int64_t drift_ns = 0; ///< total nudge applied, positive delays the schedule
         };
 
-        static constexpr int64_t LEAD_WINDOW_NS = 2'000'000'000LL;
+        /// Longer than a sender encoder's latency swings, so a quiet spell barely pulls the schedule earlier
+        static constexpr int64_t LEAD_WINDOW_NS = 60'000'000'000LL;
         /// Frames per window whose lead is ignored, so a one-off slow decode doesn't move the schedule
         static constexpr size_t LEAD_OUTLIERS = 2;
         static constexpr int64_t MAX_DRIFT_PPM = 100;
@@ -76,12 +75,7 @@ public:
                 last_ready = ready_ns;
 
                 int64_t due = due_ref + media_time_rtp90k_delta_ns(rtp_ts, ts_ref) + drift_step();
-                Anchor stepped = Anchor::NONE;
-                if (int64_t step = record_lead(ready_ns, due - ready_ns)) {
-                        due += step;
-                        stepped = Anchor::LATENCY_STEP;
-                        consecutive_late = 0;
-                }
+                record_lead(ready_ns, due - ready_ns);
                 ts_ref = rtp_ts;
                 due_ref = due;
 
@@ -90,11 +84,11 @@ public:
                                 return anchor(now_ns, ready_ns, rtp_ts, ssrc, frame_time_ns, Anchor::LATE_FRAMES);
                         }
                         stats.late_drops += 1;
-                        return { false, now_ns, stepped };
+                        return { false, now_ns, Anchor::NONE };
                 }
                 consecutive_late = 0;
                 stats.frames += 1;
-                return { true, std::max(due, now_ns), stepped };
+                return { true, std::max(due, now_ns), Anchor::NONE };
         }
 
         /// The anchored mapping, valid until the next call to schedule()
@@ -168,8 +162,9 @@ private:
                 stats.lead_samples += 1;
         }
 
-        /// @returns a step to apply to the schedule now, 0 if none
-        int64_t record_lead(int64_t ready_ns, int64_t lead)
+        // Never stepped: a sender's latency swings vary more between windows than `depth` covers, so only
+        // late frames re-anchor it later, and excess lead from a startup backlog is slewed off
+        void record_lead(int64_t ready_ns, int64_t lead)
         {
                 record_lead_stats(lead);
                 window_frames += 1;
@@ -178,23 +173,12 @@ private:
                         std::sort(window_lowest.begin(), window_lowest.end());
                 }
                 if (ready_ns - window_start < LEAD_WINDOW_NS) {
-                        return 0;
+                        return;
                 }
-                bool enough = window_frames > LEAD_OUTLIERS;
-                int64_t error = depth * frame_time - window_lowest.back();
+                if (window_frames > LEAD_OUTLIERS) {
+                        correction = depth * frame_time - window_lowest.back();
+                }
                 reset_window(ready_ns);
-                if (!enough) {
-                        return 0;
-                }
-                // Only excess lead, from an anchor taken during a startup backlog, is stepped off. A shortfall is
-                // slewed: a sender or decoder stall shortens lead briefly, and frames that do go late re-anchor
-                if (error < -frame_time) {
-                        correction = 0;
-                        stats.steps += 1;
-                        return error;
-                }
-                correction = error;
-                return 0;
         }
 
         void reset_window(int64_t ready_ns)
@@ -236,6 +220,9 @@ private:
  */
 class FrameTimestamps {
 public:
+        /// Well above the decoded queue (a second of frames when scheduled) plus frames in flight in the codec
+        static constexpr size_t CAPACITY = 128;
+
         struct Entry {
                 uint32_t frame_seq;
                 uint32_t rtp_ts;
@@ -260,8 +247,6 @@ public:
         }
 
 private:
-        /// Well above the decoded queue (8) plus frames in flight in the codec
-        static constexpr size_t CAPACITY = 64;
         mutable std::mutex lock;
         std::array<Entry, CAPACITY> entries{};
         std::array<bool, CAPACITY> valid{};

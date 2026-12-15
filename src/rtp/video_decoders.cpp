@@ -1130,7 +1130,6 @@ static const char *anchor_name(FrameScheduler::Anchor anchor) {
     case FrameScheduler::Anchor::FRAME_RATE: return "frame rate changed";
     case FrameScheduler::Anchor::TIMESTAMP_JUMP: return "sender timestamps jumped";
     case FrameScheduler::Anchor::LATE_FRAMES: return "frames consistently late";
-    case FrameScheduler::Anchor::LATENCY_STEP: return "frames held longer than needed";
     }
     return "unknown";
 }
@@ -1170,8 +1169,7 @@ static bool wait_for_scheduled_slot(state_video_decoder *decoder, FrameScheduler
     FrameScheduler::Decision decision = scheduler.schedule(now, async_decoded_ns(decoder, now), entry->rtp_ts,
                                                            entry->ssrc, frame_time);
     if (decision.anchored != FrameScheduler::Anchor::NONE) {
-        LOG(LOG_LEVEL_INFO) << MOD_NAME << "Scheduled output "
-                << (decision.anchored == FrameScheduler::Anchor::LATENCY_STEP ? "stepped" : "anchored")
+        LOG(LOG_LEVEL_INFO) << MOD_NAME << "Scheduled output anchored"
                 << " (" << anchor_name(decision.anchored) << "): frames held " << depth << " x "
                 << frame_time / 1000000.0 << " ms after the latest one is decoded.\n";
     }
@@ -1199,7 +1197,6 @@ static void report_scheduled_output(FrameScheduler &scheduler, int64_t *next_rep
             << " / Late drops: " << stats.late_drops
             << " / Missing frames: " << stats.missing
             << " / Anchors: " << stats.anchors
-            << " / Steps: " << stats.steps
             << " / Min lead (ms): " << stats.min_lead_ns / 1000000.0
             << " / Mean lead (ms): " << stats.lead_sum_ns / static_cast<double>(stats.lead_samples) / 1000000.0
             << " / Max lead (ms): " << stats.max_lead_ns / 1000000.0

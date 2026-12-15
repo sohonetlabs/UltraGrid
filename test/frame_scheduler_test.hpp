@@ -19,10 +19,11 @@ class frame_scheduler_test : public CPPUNIT_NS::TestFixture
   CPPUNIT_TEST( test_timestamp_backwards_reanchors );
   CPPUNIT_TEST( test_frame_rate_change_reanchors );
   CPPUNIT_TEST( test_drift_is_tracked );
-  CPPUNIT_TEST( test_late_anchor_steps_earlier );
+  CPPUNIT_TEST( test_late_anchor_slews_earlier );
   CPPUNIT_TEST( test_small_latency_change_slews );
   CPPUNIT_TEST( test_decode_jitter_does_not_step );
   CPPUNIT_TEST( test_stall_does_not_step );
+  CPPUNIT_TEST( test_latency_swing_settles );
   CPPUNIT_TEST( test_pbuf_skips_audio_behind_step );
   CPPUNIT_TEST( test_frame_timestamps_lookup );
   CPPUNIT_TEST_SUITE_END();
@@ -44,10 +45,11 @@ public:
   void test_timestamp_backwards_reanchors();
   void test_frame_rate_change_reanchors();
   void test_drift_is_tracked();
-  void test_late_anchor_steps_earlier();
+  void test_late_anchor_slews_earlier();
   void test_small_latency_change_slews();
   void test_decode_jitter_does_not_step();
   void test_stall_does_not_step();
+  void test_latency_swing_settles();
   void test_pbuf_skips_audio_behind_step();
   void test_frame_timestamps_lookup();
 };
