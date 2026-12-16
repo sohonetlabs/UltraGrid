@@ -50,6 +50,7 @@
 #include "debug.h"
 #include "host.h"
 #include "lib_common.h"
+#include "utils/frame_scheduler.hpp"
 #include "utils/media_time.h"
 #include "utils/misc.h"
 #include "video.h"
@@ -60,6 +61,7 @@
 
 #include <cmpto_j2k_dec.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -330,14 +332,17 @@ static void clear_decompressed_frames(struct state_decompress_j2k *s)
         }
 }
 
-/// Scheduled output holds decoded frames until their slot, which can be most of a second behind a slow sender
-static unsigned int decoded_queue_headroom(double fps)
+/// Scheduled output holds decoded frames until their slot, which can be most of a second behind a slow sender.
+/// The whole queue is capped well inside the display's timestamp ring, or queued frames would lose their timestamps.
+static unsigned int decoded_queue_headroom(double fps, unsigned int in_flight)
 {
         const char *scheduled = get_commandline_param("scheduled-output");
-        if (scheduled == nullptr || atoi(scheduled) <= 0) {
+        char *end = nullptr;
+        if (scheduled == nullptr || strtol(scheduled, &end, 10) <= 0 || end == scheduled || *end != '\0') {
                 return DECODED_QUEUE_HEADROOM;
         }
-        return max(DECODED_QUEUE_HEADROOM, static_cast<unsigned int>(ceil(fps)));
+        const unsigned int ring_room = FrameTimestamps::CAPACITY / 2 > in_flight ? FrameTimestamps::CAPACITY / 2 - in_flight : 0;
+        return max(DECODED_QUEUE_HEADROOM, min(static_cast<unsigned int>(ceil(fps)), ring_room));
 }
 
 static int j2k_decompress_reconfigure(void *state, struct video_desc desc,
@@ -348,7 +353,7 @@ static int j2k_decompress_reconfigure(void *state, struct video_desc desc,
         clear_decompressed_frames(s);
         {
                 lock_guard<mutex> lk(s->lock);
-                s->max_decoded_frames = s->max_in_frames + 1 + decoded_queue_headroom(desc.fps);
+                s->max_decoded_frames = s->max_in_frames + 1 + decoded_queue_headroom(desc.fps, s->max_in_frames + 1);
         }
 
         if (out_codec == VIDEO_CODEC_NONE) { // probe format
