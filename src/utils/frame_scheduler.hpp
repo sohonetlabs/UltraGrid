@@ -20,12 +20,14 @@
 /**
  * Maps the sender's capture clock onto the receiver's raw clock, so each frame is handed off a
  * fixed time after capture. The mapping is slewed so that the latest-decoded frames of each window,
- * bar a few outliers, are handed off `depth` frame times after they were decoded.
+ * bar a few outliers, are handed off `depth` frame times after they were decoded. It is stepped
+ * earlier only to clear a decode backlog just after anchoring, or to keep lead within what the
+ * decoded queue holds.
  * Times are in ns. Not thread-safe; owned by the display thread.
  */
 class FrameScheduler {
 public:
-        enum class Anchor { NONE, FIRST_FRAME, NEW_SSRC, FRAME_RATE, TIMESTAMP_JUMP, LATE_FRAMES };
+        enum class Anchor { NONE, FIRST_FRAME, NEW_SSRC, FRAME_RATE, TIMESTAMP_JUMP, LATE_FRAMES, DECODE_BACKLOG };
 
         struct Decision {
                 bool hand_off;    ///< false: the frame is too late, drop it
@@ -38,6 +40,7 @@ public:
                 uint64_t late_drops = 0;
                 uint64_t missing = 0;
                 uint64_t anchors = 0;
+                uint64_t lead_limited = 0; ///< frames whose lead was cut to max_lead_ns()
                 /// Lead is the time from a frame being decoded to its hand-off
                 int64_t min_lead_ns = std::numeric_limits<int64_t>::max();
                 int64_t max_lead_ns = std::numeric_limits<int64_t>::min();
@@ -52,6 +55,22 @@ public:
         static constexpr size_t LEAD_OUTLIERS = 2;
         static constexpr int64_t MAX_DRIFT_PPM = 100;
         static constexpr int64_t TIMESTAMP_JUMP_NS = 1'000'000'000LL;
+        /// After an anchor, lead is ignored while a decoder's warm-up backlog drains, then measured for
+        /// a window too short to mistake a sender's quiet spell for the backlog
+        static constexpr int64_t SETTLE_DELAY_NS = 1'000'000'000LL;
+        static constexpr int64_t SETTLE_WINDOW_NS = 1'000'000'000LL;
+        /// The decoded queue is sized to hold this much lead; beyond it, it drops frames while they wait
+        static constexpr int64_t MAX_LEAD_NS = 1'000'000'000LL;
+        static constexpr int64_t MAX_LEAD_FRAMES = 32;
+        /// Above any depth, so the cap never cuts into the target lead at low frame rates
+        static constexpr int64_t MIN_LEAD_FRAMES = 8;
+
+        static int64_t max_lead_frames(int64_t frame_time_ns)
+        {
+                return std::clamp((MAX_LEAD_NS + frame_time_ns - 1) / frame_time_ns, MIN_LEAD_FRAMES, MAX_LEAD_FRAMES);
+        }
+
+        static int64_t max_lead_ns(int64_t frame_time_ns) { return max_lead_frames(frame_time_ns) * frame_time_ns; }
 
         explicit FrameScheduler(int depth_frames) : depth(depth_frames) {}
 
@@ -75,20 +94,35 @@ public:
                 last_ready = ready_ns;
 
                 int64_t due = due_ref + media_time_rtp90k_delta_ns(rtp_ts, ts_ref) + drift_step();
-                record_lead(ready_ns, due - ready_ns);
+                if (due - ready_ns > max_lead_ns(frame_time)) {
+                        due = ready_ns + max_lead_ns(frame_time);
+                        stats.lead_limited += 1;
+                }
+                Anchor stepped = Anchor::NONE;
+                if (int64_t step = record_lead(ready_ns, due - ready_ns)) {
+                        due += step;
+                        stepped = Anchor::DECODE_BACKLOG;
+                        stats.anchors += 1;
+                        backlog_before_ns = now_ns;
+                }
                 ts_ref = rtp_ts;
                 due_ref = due;
 
                 if (due - now_ns < -frame_time / 2) {
+                        // Frames queued before a backlog step are late by it; they are dropped, not re-anchored to
+                        if (ready_ns <= backlog_before_ns) {
+                                stats.late_drops += 1;
+                                return { false, now_ns, stepped };
+                        }
                         if (++consecutive_late > depth) {
                                 return anchor(now_ns, ready_ns, rtp_ts, ssrc, frame_time_ns, Anchor::LATE_FRAMES);
                         }
                         stats.late_drops += 1;
-                        return { false, now_ns, Anchor::NONE };
+                        return { false, now_ns, stepped };
                 }
                 consecutive_late = 0;
                 stats.frames += 1;
-                return { true, std::max(due, now_ns), Anchor::NONE };
+                return { true, std::max(due, now_ns), stepped };
         }
 
         /// The anchored mapping, valid until the next call to schedule()
@@ -145,7 +179,9 @@ private:
                 last_ready = ready_ns;
                 due_ref = ready_ns + depth * frame_time;
                 consecutive_late = 0;
-                reset_window(ready_ns);
+                backlog_before_ns = std::numeric_limits<int64_t>::min();
+                reset_window(ready_ns + SETTLE_DELAY_NS);
+                settling = true;
                 correction = 0;
                 stats.anchors += 1;
                 stats.frames += 1;
@@ -162,23 +198,36 @@ private:
                 stats.lead_samples += 1;
         }
 
-        // Never stepped: a sender's latency swings vary more between windows than `depth` covers, so only
-        // late frames re-anchor it later, and excess lead from a startup backlog is slewed off
-        void record_lead(int64_t ready_ns, int64_t lead)
+        /// @returns a step to clear a decode backlog seen just after anchoring, 0 if none
+        // Not stepped otherwise: a sender's latency swings vary more between windows than `depth` covers
+        int64_t record_lead(int64_t ready_ns, int64_t lead)
         {
                 record_lead_stats(lead);
+                if (ready_ns < window_start) {
+                        return 0;
+                }
                 window_frames += 1;
                 if (lead < window_lowest.back()) {
                         window_lowest.back() = lead;
                         std::sort(window_lowest.begin(), window_lowest.end());
                 }
-                if (ready_ns - window_start < LEAD_WINDOW_NS) {
-                        return;
+                const int64_t window = settling ? std::max<int64_t>(SETTLE_WINDOW_NS, (LEAD_OUTLIERS + 1) * frame_time) : LEAD_WINDOW_NS;
+                if (ready_ns - window_start < window) {
+                        return 0;
                 }
-                if (window_frames > LEAD_OUTLIERS) {
-                        correction = depth * frame_time - window_lowest.back();
-                }
+                const bool settled = std::exchange(settling, false);
+                const bool enough = window_frames > LEAD_OUTLIERS;
+                const int64_t error = depth * frame_time - window_lowest.back();
                 reset_window(ready_ns);
+                if (!enough) {
+                        return 0;
+                }
+                if (settled && error < -frame_time) {
+                        correction = 0;
+                        return error;
+                }
+                correction = error;
+                return 0;
         }
 
         void reset_window(int64_t ready_ns)
@@ -207,6 +256,8 @@ private:
         uint32_t ts_ref = 0;
         int64_t due_ref = 0;
         int consecutive_late = 0;
+        bool settling = false; ///< in the first window after an anchor
+        int64_t backlog_before_ns = std::numeric_limits<int64_t>::min(); ///< frames decoded by the last backlog step
         int64_t window_start = 0;
         size_t window_frames = 0;
         std::array<int64_t, LEAD_OUTLIERS + 1> window_lowest = make_window_lowest();
@@ -220,7 +271,7 @@ private:
  */
 class FrameTimestamps {
 public:
-        /// Well above the decoded queue (a second of frames when scheduled) plus frames in flight in the codec
+        /// Well above the decoded queue (up to MAX_LEAD_FRAMES when scheduled) plus frames in flight in the codec
         static constexpr size_t CAPACITY = 128;
 
         struct Entry {
@@ -251,5 +302,7 @@ private:
         std::array<Entry, CAPACITY> entries{};
         std::array<bool, CAPACITY> valid{};
 };
+
+static_assert(FrameScheduler::MAX_LEAD_FRAMES * 2 <= FrameTimestamps::CAPACITY);
 
 #endif // !defined UTILS_FRAME_SCHEDULER_HPP_8C2D4E1F_7A36_4B95_B0E8_3F6A9C1D5E72

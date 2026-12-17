@@ -1,6 +1,10 @@
+#ifdef HAVE_CONFIG_H
 #include "config.h"
 #include "config_unix.h"
 #include "config_win32.h"
+#endif
+
+#ifdef HAVE_CPPUNIT
 
 #include <cppunit/config/SourcePrefix.h>
 #include <cstdint>
@@ -283,29 +287,70 @@ frame_scheduler_test::test_drift_is_tracked()
 }
 
 void
-frame_scheduler_test::test_late_anchor_slews_earlier()
+frame_scheduler_test::test_decode_backlog_steps_earlier()
 {
-        // The first frame is decoded during the decoder's warm-up, well behind the frames after it
+        // The first frame is decoded after the decoder's warm-up; the frames queued behind it then
+        // come out of the in-order decoder one decode time apart
         const int64_t warm_up = 400'000'000;
-        const int64_t windows = 3;
+        const int64_t decode_time = 10'000'000;
         FrameScheduler scheduler(DEPTH);
-        CPPUNIT_ASSERT_EQUAL(slot(0) + warm_up, run(scheduler, 0, decoded(0) + warm_up).due_ns);
+        int64_t ready = decoded(0) + warm_up;
+        int64_t handed_off = run(scheduler, 0, ready).due_ns;
+        CPPUNIT_ASSERT_EQUAL(slot(0) + warm_up, handed_off);
 
-        int64_t last_lead = 0;
-        for (int64_t k = 1; k < windows * FrameScheduler::LEAD_WINDOW_NS / FT; ++k) {
+        int64_t stepped_at = -1;
+        for (int64_t k = 1; k < 4 * FrameScheduler::SETTLE_WINDOW_NS / FT; ++k) {
+                ready = std::max(decoded(k), ready + decode_time);
+                // The display thread collects the next frame once it has handed off the previous one
+                FrameScheduler::Decision d = run(scheduler, k, std::max(ready, handed_off), ready);
+                if (d.anchored == FrameScheduler::Anchor::DECODE_BACKLOG) {
+                        CPPUNIT_ASSERT_EQUAL(int64_t{-1}, stepped_at);
+                        stepped_at = k;
+                }
+                if (d.hand_off) {
+                        handed_off = d.due_ns;
+                        if (stepped_at != -1) {
+                                CPPUNIT_ASSERT_EQUAL(slot(k), d.due_ns);
+                        }
+                }
+        }
+        CPPUNIT_ASSERT(stepped_at > 0);
+        CPPUNIT_ASSERT(decoded(stepped_at) - (decoded(0) + warm_up) <
+                       FrameScheduler::SETTLE_DELAY_NS + FrameScheduler::SETTLE_WINDOW_NS + FT);
+
+        // The frames queued behind the warm-up are skipped once, without re-anchoring
+        FrameScheduler::Stats stats = scheduler.take_stats();
+        CPPUNIT_ASSERT_EQUAL(uint64_t{2}, stats.anchors);
+        CPPUNIT_ASSERT(stats.late_drops <= static_cast<uint64_t>(warm_up / FT + 1));
+}
+
+void
+frame_scheduler_test::test_lead_is_capped()
+{
+        // An encoder that slows by 1.5 s over 2 s, then recovers as fast, leaving more lead than the queue holds
+        const int64_t ramp = 50;
+        const int64_t peak = 1'500'000'000;
+        auto extra = [&](int64_t k) {
+                if (k < 100 || k >= 100 + 2 * ramp) {
+                        return int64_t{0};
+                }
+                int64_t phase = k - 100;
+                return peak * (phase < ramp ? phase : 2 * ramp - phase) / ramp;
+        };
+        FrameScheduler scheduler(DEPTH);
+        for (int64_t k = 0; k < 100 + 2 * ramp; ++k) {
+                run(scheduler, k, decoded(k) + extra(k));
+        }
+        scheduler.take_stats();
+
+        for (int64_t k = 100 + 2 * ramp; k < 1000; ++k) {
                 FrameScheduler::Decision d = run(scheduler, k, decoded(k));
                 CPPUNIT_ASSERT(d.hand_off);
-                CPPUNIT_ASSERT(d.anchored == FrameScheduler::Anchor::NONE);
-                last_lead = d.due_ns - decoded(k);
+                CPPUNIT_ASSERT(d.due_ns - decoded(k) <= FrameScheduler::max_lead_ns(FT));
         }
-        // Slewed from the end of the first window only
-        const int64_t max_slew = (windows - 1) * FrameScheduler::LEAD_WINDOW_NS * FrameScheduler::MAX_DRIFT_PPM / 1'000'000;
-        CPPUNIT_ASSERT(last_lead < DEPTH * FT + warm_up - max_slew / 2);
-        CPPUNIT_ASSERT(last_lead >= DEPTH * FT + warm_up - max_slew);
-
         FrameScheduler::Stats stats = scheduler.take_stats();
-        CPPUNIT_ASSERT_EQUAL(uint64_t{1}, stats.anchors);
         CPPUNIT_ASSERT_EQUAL(uint64_t{0}, stats.late_drops);
+        CPPUNIT_ASSERT(stats.lead_limited > 0);
 }
 
 void
@@ -425,3 +470,5 @@ frame_scheduler_test::test_frame_timestamps_lookup()
         CPPUNIT_ASSERT(!timestamps.find(5).has_value());
         CPPUNIT_ASSERT_EQUAL(uint32_t{2000}, timestamps.find(5 + FrameTimestamps::CAPACITY)->rtp_ts);
 }
+
+#endif // defined HAVE_CPPUNIT

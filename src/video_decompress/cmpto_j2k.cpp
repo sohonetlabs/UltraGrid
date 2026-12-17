@@ -332,17 +332,18 @@ static void clear_decompressed_frames(struct state_decompress_j2k *s)
         }
 }
 
-/// Scheduled output holds decoded frames until their slot, which can be most of a second behind a slow sender.
+/// Scheduled output holds decoded frames until their slot, up to the scheduler's maximum lead.
 /// The whole queue is capped well inside the display's timestamp ring, or queued frames would lose their timestamps.
 static unsigned int decoded_queue_headroom(double fps, unsigned int in_flight)
 {
         const char *scheduled = get_commandline_param("scheduled-output");
         char *end = nullptr;
-        if (scheduled == nullptr || strtol(scheduled, &end, 10) <= 0 || end == scheduled || *end != '\0') {
+        if (scheduled == nullptr || strtol(scheduled, &end, 10) <= 0 || end == scheduled || *end != '\0' || fps <= 0) {
                 return DECODED_QUEUE_HEADROOM;
         }
+        const auto max_lead_frames = static_cast<unsigned int>(FrameScheduler::max_lead_frames(llround(1e9 / fps)));
         const unsigned int ring_room = FrameTimestamps::CAPACITY / 2 > in_flight ? FrameTimestamps::CAPACITY / 2 - in_flight : 0;
-        return max(DECODED_QUEUE_HEADROOM, min(static_cast<unsigned int>(ceil(fps)), ring_room));
+        return max(DECODED_QUEUE_HEADROOM, min(max_lead_frames + DECODED_QUEUE_HEADROOM, ring_room));
 }
 
 static int j2k_decompress_reconfigure(void *state, struct video_desc desc,

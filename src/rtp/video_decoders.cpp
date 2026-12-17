@@ -228,19 +228,25 @@ struct reported_statistics_cumul {
         chrono::steady_clock::time_point t_last = chrono::steady_clock::now();
         unsigned long int displayed = 0, corrupted = 0, missing = 0;
         atomic_ulong dropped = 0; ///< also counted by the receive thread for frames that never reach FEC
+        atomic_ulong undisplayed = 0; ///< counted as displayed when decoded, then dropped before display
         atomic_ulong fec_ok = 0, fec_corrected = 0, fec_nok = 0;
         void print() {
                 ostringstream fec;
                 if (fec_ok + fec_nok + fec_corrected > 0) {
                         fec << " FEC noerr/OK/NOK: " << SBOLD(fec_ok) << "/" << SBOLD(fec_corrected) << "/" << SBOLD(fec_nok);
                 }
+                const unsigned long disp = shown();
+                const unsigned long drop = dropped + displayed - disp;
                 LOG(LOG_LEVEL_INFO) << SUNDERLINE("Video dec stats") << " (cumulative): "
-                        << SBOLD(displayed + dropped + missing) << " total / "
-                        << SBOLD(displayed) << " disp / "
-                        << SBOLD(dropped) << " drop / "
+                        << SBOLD(disp + drop + missing) << " total / "
+                        << SBOLD(disp) << " disp / "
+                        << SBOLD(drop) << " drop / "
                         << SBOLD(corrupted) << " corr / "
                         << SBOLD(missing) << " missing."
                         << fec.str() << "\n";
+        }
+        unsigned long shown() const {
+                return displayed - min<unsigned long>(undisplayed, displayed);
         }
         void update(int buffer_number) {
                 if (last_buffer_number != -1) {
@@ -1102,6 +1108,7 @@ ADD_TO_PARAM("scheduled-output", "* scheduled-output=<frames>\n"
 
 /// Below the J2K decoded queue cap, which also holds frames waiting for the other 3D eye
 constexpr int MAX_SCHEDULED_DEPTH = 6;
+static_assert(MAX_SCHEDULED_DEPTH < FrameScheduler::MIN_LEAD_FRAMES);
 constexpr int64_t SCHEDULED_OUTPUT_REPORT_NS = 10 * NS_IN_SEC;
 
 static int get_scheduled_depth() {
@@ -1130,6 +1137,7 @@ static const char *anchor_name(FrameScheduler::Anchor anchor) {
     case FrameScheduler::Anchor::FRAME_RATE: return "frame rate changed";
     case FrameScheduler::Anchor::TIMESTAMP_JUMP: return "sender timestamps jumped";
     case FrameScheduler::Anchor::LATE_FRAMES: return "frames consistently late";
+    case FrameScheduler::Anchor::DECODE_BACKLOG: return "decode backlog cleared";
     }
     return "unknown";
 }
@@ -1197,6 +1205,7 @@ static void report_scheduled_output(FrameScheduler &scheduler, int64_t *next_rep
             << " / Late drops: " << stats.late_drops
             << " / Missing frames: " << stats.missing
             << " / Anchors: " << stats.anchors
+            << " / Lead limited: " << stats.lead_limited
             << " / Min lead (ms): " << stats.min_lead_ns / 1000000.0
             << " / Mean lead (ms): " << stats.lead_sum_ns / static_cast<double>(stats.lead_samples) / 1000000.0
             << " / Max lead (ms): " << stats.max_lead_ns / 1000000.0
@@ -1263,6 +1272,7 @@ static void display_thread(void* args) {
                 bool display_frame = wait_for_scheduled_slot(decoder, scheduler, scheduled_depth, frame_seq);
                 report_scheduled_output(scheduler, &next_report);
                 if (!display_frame) {
+                    decoder->stats.undisplayed += 1;
                     // The output buffer was not handed off, so the next frame is collected into it
                     continue;
                 }
@@ -2755,7 +2765,7 @@ bool decode_video_frame(std::unique_ptr<BufferFrame> bufferFrame, vcodec_state* 
         decoder->fec_queue.push(std::move(fec_msg));
         auto t1 = std::chrono::steady_clock::now();
         double tpf = 1.0 / decoder->display_desc.fps;
-        if (std::chrono::duration_cast<std::chrono::duration<double>>(t1 - t0).count() > tpf && decoder->stats.displayed > 20) {
+        if (std::chrono::duration_cast<std::chrono::duration<double>>(t1 - t0).count() > tpf && decoder->stats.shown() > 20) {
                 decoder->slow_msg.print("Your computer may be too SLOW to play this !!!\n");
         }
 
