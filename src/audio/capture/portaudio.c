@@ -154,7 +154,7 @@ static void * audio_cap_portaudio_init(struct module *parent, const char *cfg)
         const	PaDeviceInfo *device_info = NULL;
         PaTime latency = -1.0;
         
-        s = (struct state_portaudio_capture *) malloc(sizeof(struct state_portaudio_capture));
+        s = (struct state_portaudio_capture *) calloc(1, sizeof(struct state_portaudio_capture));
 	/* 
 	 * so far we only work with portaudio
 	 * might get more complicated later..(jack?)
