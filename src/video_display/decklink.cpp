@@ -62,6 +62,7 @@
 #include "ug_runtime_error.hpp"
 #include "utils/audio_write_queue.hpp"
 #include "utils/frame_interval_stats.hpp"
+#include "utils/frame_scheduler.hpp"
 #include "utils/misc.h"
 #include "utils/text.h" // is_prefix_of
 #include "video.h"
@@ -368,6 +369,7 @@ struct state_decklink {
         AudioDriftFixer audio_drift_fixer{};
         FrameIntervalStats video_summary{"Decklink video stats", true};
         std::unique_ptr<AudioWriteQueue> audio_write_queue;
+        bool hold_audio_for_video = false; ///< scheduled audio plays against video, so starts with it
  };
 
 static void show_help(bool full);
@@ -766,7 +768,7 @@ display_decklink_reconfigure_video(void *state, struct video_desc desc)
 
         assert(s->magic == DECKLINK_MAGIC);
         
-        if (s->audio_write_queue) {
+        if (s->audio_write_queue && s->hold_audio_for_video) {
                 s->audio_write_queue->hold();
         }
         s->vid_desc = desc;
@@ -1368,7 +1370,10 @@ static void *display_decklink_init(struct module *parent, const char *fmt, unsig
                 s->audio_write_queue = std::make_unique<AudioWriteQueue>(
                                 [s](const AudioWriteQueue::Frame &frame) { display_decklink_write_audio(s, frame); },
                                 AUDIO_WRITE_QUEUE_FRAMES);
-                s->audio_write_queue->hold();
+                s->hold_audio_for_video = scheduled_output_requested(get_commandline_param("scheduled-output"));
+                if (s->hold_audio_for_video) {
+                        s->audio_write_queue->hold();
+                }
         }
 
         return (void *)s;

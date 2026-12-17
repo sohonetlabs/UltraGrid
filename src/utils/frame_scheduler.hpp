@@ -305,4 +305,14 @@ private:
 
 static_assert(FrameScheduler::MAX_LEAD_FRAMES * 2 <= FrameTimestamps::CAPACITY);
 
+/// @param param the `scheduled-output` value; invalid values are reported by the video decoder
+inline bool scheduled_output_requested(const char *param) {
+        if (param == nullptr) {
+                return false;
+        }
+        char *end = nullptr;
+        const long depth = std::strtol(param, &end, 10);
+        return end != param && *end == '\0' && depth > 0;
+}
+
 #endif // !defined UTILS_FRAME_SCHEDULER_HPP_8C2D4E1F_7A36_4B95_B0E8_3F6A9C1D5E72

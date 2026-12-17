@@ -336,9 +336,7 @@ static void clear_decompressed_frames(struct state_decompress_j2k *s)
 /// The whole queue is capped well inside the display's timestamp ring, or queued frames would lose their timestamps.
 static unsigned int decoded_queue_headroom(double fps, unsigned int in_flight)
 {
-        const char *scheduled = get_commandline_param("scheduled-output");
-        char *end = nullptr;
-        if (scheduled == nullptr || strtol(scheduled, &end, 10) <= 0 || end == scheduled || *end != '\0' || fps <= 0) {
+        if (!scheduled_output_requested(get_commandline_param("scheduled-output")) || fps <= 0) {
                 return DECODED_QUEUE_HEADROOM;
         }
         const auto max_lead_frames = static_cast<unsigned int>(FrameScheduler::max_lead_frames(llround(1e9 / fps)));
