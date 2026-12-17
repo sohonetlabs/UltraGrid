@@ -94,6 +94,7 @@ typedef struct audio_frame
                                    from. Relevant only for receiver. */
         void (*dispose)(struct audio_frame *); ///< called by sender when frame was processed
         void *dispose_udata;    ///< additional data that may the caller use in dispose
+        int64_t capture_ns;     ///< sender raw monotonic clock at capture of the first sample, 0 if unknown
 }
 audio_frame;
 
@@ -154,6 +155,8 @@ public:
         int get_sample_rate() const;
         bool has_same_prop_as(audio_frame2 const &frame) const;
         void set_duration(double duration);
+        int64_t get_capture_ns() const;
+        void set_capture_ns(int64_t capture_ns);
         void set_fec_params(int channel, fec_desc const &);
         static audio_frame2 copy_with_bps_change(audio_frame2 const &frame, int new_bps);
         void change_bps(int new_bps);
@@ -187,6 +190,7 @@ private:
         std::vector<channel> channels; /* data should be at least 4B aligned */
         audio_codec_t codec;
         double duration; ///< for compressed formats where this cannot be directly determined from samples/sample_rate
+        int64_t capture_ns = 0;
 
         friend class audio_frame2_resampler;
         friend class soxr_resampler;

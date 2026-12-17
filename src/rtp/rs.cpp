@@ -157,6 +157,7 @@ shared_ptr<video_frame> rs::encode(shared_ptr<video_frame> in)
         char *data = in->tiles[0].data;
 
         struct video_frame *out = vf_alloc_desc(video_desc_from_frame(in.get()));
+        vf_copy_metadata(out, in.get());
       
         //int encode(char *hdr, int hdr_len, char *in, int len, char **out) {
         int ss = get_ss(hdr_len, len);
@@ -213,6 +214,7 @@ audio_frame2 rs::encode(const audio_frame2 &in)
 #ifdef HAVE_ZFEC
         audio_frame2 out;
         out.init(in.get_channel_count(), in.get_codec(), in.get_bps(), in.get_sample_rate());
+        out.set_capture_ns(in.get_capture_ns());
         out.reserve(3 * in.get_data_len() / in.get_channel_count()); // just an estimate
 
         for (int i = 0; i < in.get_channel_count(); ++i) {

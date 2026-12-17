@@ -73,6 +73,7 @@
 #include "lib_common.h"
 #include "tv.h"
 #include "utils/color_out.h"
+#include "utils/media_time.h"
 #include "video.h"
 #include "video_capture.h"
 
@@ -152,7 +153,8 @@ struct vidcap_decklink_state {
         unsigned int            next_frame_time = 0; // avarege time between frames
         struct video_frame     *frame{nullptr};
         struct audio_frame      audio{};
-        queue<IDeckLinkAudioInputPacket *> audioPackets;
+        /// with the capture time of the callback that delivered it
+        queue<pair<IDeckLinkAudioInputPacket *, int64_t>> audioPackets;
         codec_t                 codec{VIDEO_CODEC_NONE};
         BMDVideoInputFlags       enable_flags      = bmdVideoInputFlagDefault;
         BMDSupportedVideoModeFlags supported_flags = bmdSupportedVideoModeDefault;
@@ -209,6 +211,7 @@ public:
         void                         *pixelFrameRight{};
         IDeckLinkVideoInputFrame     *lastFrame{nullptr};
         uint32_t                      timecode{};
+        int64_t                       capture_ns{};
         struct vidcap_decklink_state *s;
         struct device_state          &device;
         bool                         noSignalFlag{false};
@@ -346,6 +349,7 @@ HRESULT
 VideoDelegate::VideoInputFrameArrived (IDeckLinkVideoInputFrame *videoFrame, IDeckLinkAudioInputPacket *audioPacket)
 {
         bool nosig = false;
+        const int64_t now_ns = media_time_raw_now_ns();
 
 	unique_lock<mutex> lk(s->lock);
 // LOCK - LOCK - LOCK - LOCK - LOCK - LOCK - LOCK - LOCK - LOCK - LOCK - LOCK //
@@ -380,7 +384,7 @@ VideoDelegate::VideoInputFrameArrived (IDeckLinkVideoInputFrame *videoFrame, IDe
         if (audioPacket) {
                 if (s->audioPackets.size() < MAX_AUDIO_PACKETS) {
                         audioPacket->AddRef();
-                        s->audioPackets.push(audioPacket);
+                        s->audioPackets.push({audioPacket, now_ns});
                 } else {
                         LOG(LOG_LEVEL_WARNING) << MOD_NAME "Dropping audio packet, queue full.\n";
                 }
@@ -393,6 +397,7 @@ VideoDelegate::VideoInputFrameArrived (IDeckLinkVideoInputFrame *videoFrame, IDe
                 RELEASE_IF_NOT_NULL(lastFrame);
                 lastFrame = videoFrame;
                 lastFrame->AddRef();
+                capture_ns = now_ns;
 
                 IDeckLinkTimecode *tc = NULL;
                 if (videoFrame->GetTimecode(bmdTimecodeRP188Any, &tc) == S_OK) {
@@ -1414,7 +1419,7 @@ vidcap_decklink_init(struct vidcap_params *params, void **state)
 
 static void cleanup_common(struct vidcap_decklink_state *s) {
         while (!s->audioPackets.empty()) {
-                auto *audioPacket = s->audioPackets.front();
+                auto *audioPacket = s->audioPackets.front().first;
                 s->audioPackets.pop();
                 audioPacket->Release();
         }
@@ -1516,8 +1521,9 @@ static audio_frame *process_new_audio_packets(struct vidcap_decklink_state *s) {
                 return nullptr;
         }
         s->audio.data_len = 0;
+        s->audio.capture_ns = s->audioPackets.front().second;
         while (!s->audioPackets.empty()) {
-                auto *audioPacket = s->audioPackets.front();
+                auto *audioPacket = s->audioPackets.front().first;
                 s->audioPackets.pop();
 
                 void *audioFrame = nullptr;
@@ -1620,6 +1626,7 @@ vidcap_decklink_grab(void *state, struct audio_frame **audio)
 
         *audio = process_new_audio_packets(s); // return audio even if there is no video to avoid
                                                //  hoarding and then dropping of audio packets
+        const int64_t capture_ns = s->state[0].delegate->capture_ns;
 // UNLOCK - UNLOCK - UNLOCK - UNLOCK - UNLOCK - UNLOCK - UNLOCK - UNLOCK - UN //
 	lk.unlock();
 
@@ -1663,6 +1670,7 @@ vidcap_decklink_grab(void *state, struct audio_frame **audio)
 
         s->frames++;
         s->frame->timecode = s->state[0].delegate->timecode;
+        s->frame->capture_ns = capture_ns;
         return s->frame;
 }
 

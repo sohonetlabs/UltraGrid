@@ -115,7 +115,10 @@
 #include "rtp/video_decoders.h"
 #include "threadpool.hpp"
 #include "utils/color_out.h"
+#include "utils/frame_scheduler.hpp"
 #include "utils/macros.h"
+#include "utils/media_schedule.h"
+#include "utils/media_time.h"
 #include "utils/misc.h"
 #include "utils/stage_latency_stats.hpp"
 #include "utils/synchronized_queue.h"
@@ -130,6 +133,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #ifdef RECONFIGURE_IN_FUTURE_THREAD
 #include <future>
@@ -224,19 +228,25 @@ struct reported_statistics_cumul {
         chrono::steady_clock::time_point t_last = chrono::steady_clock::now();
         unsigned long int displayed = 0, corrupted = 0, missing = 0;
         atomic_ulong dropped = 0; ///< also counted by the receive thread for frames that never reach FEC
+        atomic_ulong undisplayed = 0; ///< counted as displayed when decoded, then dropped before display
         atomic_ulong fec_ok = 0, fec_corrected = 0, fec_nok = 0;
         void print() {
                 ostringstream fec;
                 if (fec_ok + fec_nok + fec_corrected > 0) {
                         fec << " FEC noerr/OK/NOK: " << SBOLD(fec_ok) << "/" << SBOLD(fec_corrected) << "/" << SBOLD(fec_nok);
                 }
+                const unsigned long disp = shown();
+                const unsigned long drop = dropped + displayed - disp;
                 LOG(LOG_LEVEL_INFO) << SUNDERLINE("Video dec stats") << " (cumulative): "
-                        << SBOLD(displayed + dropped + missing) << " total / "
-                        << SBOLD(displayed) << " disp / "
-                        << SBOLD(dropped) << " drop / "
+                        << SBOLD(disp + drop + missing) << " total / "
+                        << SBOLD(disp) << " disp / "
+                        << SBOLD(drop) << " drop / "
                         << SBOLD(corrupted) << " corr / "
                         << SBOLD(missing) << " missing."
                         << fec.str() << "\n";
+        }
+        unsigned long shown() const {
+                return displayed - min<unsigned long>(undisplayed, displayed);
         }
         void update(int buffer_number) {
                 if (last_buffer_number != -1) {
@@ -301,6 +311,8 @@ struct frame_msg {
         bool truncated = false; ///< a packet ran past the end of its tile
         bool is_displayed = false;
         bool requeued = false; ///< already triggered a reconfigure and was put back in the FEC queue
+        uint32_t rtp_ts = 0;
+        bool capture_ts = false; ///< rtp_ts is the sender's capture time
         steady_clock::time_point queued_time{}; ///< when pushed to the FEC or decompress queue
 };
 
@@ -400,6 +412,7 @@ struct state_video_decoder
         unsigned int consecutive_missing_substream = 0; ///< receive thread only
         uint32_t async_frame_seq = 0; ///< decompress thread only
         unsigned long long async_full_drops = 0; ///< decompress thread only
+        FrameTimestamps frame_timestamps; ///< capture-stamped frames in the async decompressor
 
         StageLatencyStats playout_stats{"Video playout buffer stats"};
         StageLatencyStats rebuild_stats{"Video packet rebuild stats"};
@@ -769,6 +782,9 @@ static void prepare_decompress_data_async(state_video_decoder* decoder,
     
     // Assigned here rather than taken from the packet headers, so it exists even if a tile was lost
     uint32_t frame_seq = decoder->async_frame_seq++;
+    if (msg->capture_ts) {
+            decoder->frame_timestamps.record(frame_seq, msg->rtp_ts, msg->nofec_frame->ssrc);
+    }
     for (int pos = 0; pos < tile_count; ++pos) {
             (*data)[pos].decoder = decoder;
             (*data)[pos].pos = pos;
@@ -983,7 +999,7 @@ static int32_t frame_seq_diff(uint32_t a, uint32_t b)
  * Each tile (eg. 3D eye) is decoded by its own decompressor, which can drop or fail a frame
  * independently, so tiles are only displayed together once they come from the same frame.
  */
-static bool async_collect_frame(state_video_decoder* decoder) {
+static bool async_collect_frame(state_video_decoder* decoder, uint32_t *frame_seq) {
     int tile_count = 0;
     if(decoder->frame) {
         tile_count = static_cast<int>(decoder->frame->tile_count);
@@ -1033,6 +1049,7 @@ static bool async_collect_frame(state_video_decoder* decoder) {
             all_popped = all_popped && status == DECODER_GOT_FRAME;
         }
         if (all_popped) {
+            *frame_seq = newest;
             return true;
         }
     }
@@ -1083,6 +1100,118 @@ static void notify_buffer_swapped(state_video_decoder* decoder) {
     decoder->buffer_swapped_cv.notify_one();
 }
 
+ADD_TO_PARAM("scheduled-output", "* scheduled-output=<frames>\n"
+             "  Hand each frame off <frames> frame times after it is decoded (the latest-decoded frames\n"
+             "  set the delay), spaced by the sender's capture timestamps, instead of as soon as it is\n"
+             "  decoded. Needs a capture-stamping sender and an async decompressor (J2K); other streams\n"
+             "  are displayed as soon as decoded.\n");
+
+/// Below the J2K decoded queue cap, which also holds frames waiting for the other 3D eye
+constexpr int MAX_SCHEDULED_DEPTH = 6;
+static_assert(MAX_SCHEDULED_DEPTH < FrameScheduler::MIN_LEAD_FRAMES);
+constexpr int64_t SCHEDULED_OUTPUT_REPORT_NS = 10 * NS_IN_SEC;
+
+static int get_scheduled_depth() {
+    const char *param = get_commandline_param("scheduled-output");
+    if (param == nullptr) {
+        return 0;
+    }
+    char *end = nullptr;
+    long depth = strtol(param, &end, 10);
+    if (end == param || *end != '\0' || depth < 0) {
+        LOG(LOG_LEVEL_ERROR) << MOD_NAME << "Invalid scheduled-output \"" << param << "\", frames are displayed as soon as decoded.\n";
+        return 0;
+    }
+    if (depth > MAX_SCHEDULED_DEPTH) {
+        LOG(LOG_LEVEL_WARNING) << MOD_NAME << "scheduled-output limited to " << MAX_SCHEDULED_DEPTH << " frames.\n";
+        return MAX_SCHEDULED_DEPTH;
+    }
+    return static_cast<int>(depth);
+}
+
+static const char *anchor_name(FrameScheduler::Anchor anchor) {
+    switch (anchor) {
+    case FrameScheduler::Anchor::NONE: return "none";
+    case FrameScheduler::Anchor::FIRST_FRAME: return "first frame";
+    case FrameScheduler::Anchor::NEW_SSRC: return "sender restarted";
+    case FrameScheduler::Anchor::FRAME_RATE: return "frame rate changed";
+    case FrameScheduler::Anchor::TIMESTAMP_JUMP: return "sender timestamps jumped";
+    case FrameScheduler::Anchor::LATE_FRAMES: return "frames consistently late";
+    case FrameScheduler::Anchor::DECODE_BACKLOG: return "decode backlog cleared";
+    }
+    return "unknown";
+}
+
+/// When every tile of the collected frame had been decoded, or `fallback` if a decompressor can't tell
+static int64_t async_decoded_ns(state_video_decoder *decoder, int64_t fallback) {
+    int64_t decoded = 0;
+    for (unsigned pos = 0; pos < decoder->frame->tile_count; ++pos) {
+        int64_t tile_decoded = 0;
+        size_t len = sizeof tile_decoded;
+        if (!decompress_get_property(decoder->decompress_state.at(pos), DECOMPRESS_PROPERTY_ASYNC_POPPED_DECODED_NS,
+                                     &tile_decoded, &len) || tile_decoded == 0) {
+            return fallback;
+        }
+        decoded = std::max(decoded, tile_decoded);
+    }
+    return decoded;
+}
+
+/**
+ * Sleeps until the collected frame's slot.
+ * @retval false the frame is too late and must not be displayed
+ */
+static bool wait_for_scheduled_slot(state_video_decoder *decoder, FrameScheduler &scheduler, int depth,
+                                    uint32_t frame_seq) {
+    auto entry = decoder->frame_timestamps.find(frame_seq);
+    double fps = decoder->received_vid_desc.fps;
+    if (!entry || fps <= 0) {
+        LOG_ONCE(LOG_LEVEL_WARNING, to_fourcc('S', 'C', 'J', 'T'), MOD_NAME "Frames have no capture timestamp, displaying them as soon as decoded.\n");
+        scheduler.reset();
+        media_schedule_clear();
+        return true;
+    }
+
+    int64_t frame_time = llround(NS_IN_SEC / fps);
+    int64_t now = media_time_raw_now_ns();
+    FrameScheduler::Decision decision = scheduler.schedule(now, async_decoded_ns(decoder, now), entry->rtp_ts,
+                                                           entry->ssrc, frame_time);
+    if (decision.anchored != FrameScheduler::Anchor::NONE) {
+        LOG(LOG_LEVEL_INFO) << MOD_NAME << "Scheduled output anchored"
+                << " (" << anchor_name(decision.anchored) << "): frames held " << depth << " x "
+                << frame_time / 1000000.0 << " ms after the latest one is decoded.\n";
+    }
+    if (auto ref = scheduler.reference()) {
+        media_schedule_publish(ref->first, ref->second, frame_time);
+    }
+    if (!decision.hand_off) {
+        return false;
+    }
+    std::this_thread::sleep_for(nanoseconds(decision.due_ns - now));
+    return true;
+}
+
+static void report_scheduled_output(FrameScheduler &scheduler, int64_t *next_report) {
+    int64_t now = media_time_raw_now_ns();
+    if (now < *next_report) {
+        return;
+    }
+    *next_report = now + SCHEDULED_OUTPUT_REPORT_NS;
+    FrameScheduler::Stats stats = scheduler.take_stats();
+    if (stats.lead_samples == 0) {
+        return;
+    }
+    LOG(LOG_LEVEL_INFO) << MOD_NAME << "Scheduled output stats (10 s) - Frames: " << stats.frames
+            << " / Late drops: " << stats.late_drops
+            << " / Missing frames: " << stats.missing
+            << " / Anchors: " << stats.anchors
+            << " / Lead limited: " << stats.lead_limited
+            << " / Min lead (ms): " << stats.min_lead_ns / 1000000.0
+            << " / Mean lead (ms): " << stats.lead_sum_ns / static_cast<double>(stats.lead_samples) / 1000000.0
+            << " / Max lead (ms): " << stats.max_lead_ns / 1000000.0
+            << " / Drift (ms): " << stats.drift_ns / 1000000.0 << "\n";
+}
+
 /**
  * The display thread. This thread is responsible for collecting the frames from the decompression
  * API and displaying them. It can either receive from the asynchronous API provided by a decompression
@@ -1097,6 +1226,9 @@ static void display_thread(void* args) {
     long long force_putf_timeout = get_force_putf_timeout();
     long long putf_timeout = force_putf_timeout != -1 ? force_putf_timeout : PUTF_NONBLOCK;
 
+    const int scheduled_depth = get_scheduled_depth();
+    FrameScheduler scheduler(scheduled_depth);
+    int64_t next_report = media_time_raw_now_ns() + SCHEDULED_OUTPUT_REPORT_NS;
 
     while(decoder->should_display) {
         bool display_shutdown = false;
@@ -1120,8 +1252,9 @@ static void display_thread(void* args) {
         bool is_async = decoder_is_async(decoder);
 
         // Collect the frame from either the async collection or the sync collection
+        uint32_t frame_seq = 0;
         if(is_async) {
-            display_shutdown = !async_collect_frame(decoder);
+            display_shutdown = !async_collect_frame(decoder, &frame_seq);
         }
         else {
             display_shutdown = !sync_collect_frame(decoder);
@@ -1132,12 +1265,30 @@ static void display_thread(void* args) {
             break;
         }
 
+        if (scheduled_depth > 0) {
+            if (!is_async) {
+                LOG_ONCE(LOG_LEVEL_WARNING, to_fourcc('S', 'C', 'S', 'Y'), MOD_NAME "scheduled-output needs an async decompressor, frames are displayed as soon as decoded.\n");
+            } else {
+                bool display_frame = wait_for_scheduled_slot(decoder, scheduler, scheduled_depth, frame_seq);
+                report_scheduled_output(scheduler, &next_report);
+                if (!display_frame) {
+                    decoder->stats.undisplayed += 1;
+                    // The output buffer was not handed off, so the next frame is collected into it
+                    continue;
+                }
+            }
+        }
+
         // Display the frame
         int ret = display_put_frame(decoder->display, decoder->frame, putf_timeout);
 
         // Refresh the decoder frame
         decoder->frame = display_get_frame(decoder->display);
         notify_buffer_swapped(decoder);
+    }
+
+    if (scheduled_depth > 0) {
+        media_schedule_clear();
     }
 
     while(decoder->display_queue.size() > 0) {
@@ -2249,6 +2400,7 @@ bool decode_video_frame(std::unique_ptr<BufferFrame> bufferFrame, vcodec_state* 
     int bufferNumber = 0;
     int packetType = 0;
     bool decrypt = false;
+    bool captureTs = false;
 
     // Check if there is a frame buffer assigned to the decoder. If not, then
     // error out.
@@ -2330,6 +2482,7 @@ bool decode_video_frame(std::unique_ptr<BufferFrame> bufferFrame, vcodec_state* 
             // Get any FEC settings
             fecData = getFecData(packet);
             decrypt = PT_VIDEO_IS_ENCRYPTED(packet.pt);
+            captureTs = media_time_has_marker(packet.extn, packet.extn_type, packet.extn_len);
 
             if (!PT_VIDEO_HAS_FEC(packet.pt))
             {
@@ -2599,6 +2752,8 @@ bool decode_video_frame(std::unique_ptr<BufferFrame> bufferFrame, vcodec_state* 
         frame = NULL;
         fec_msg->recv_frame->fec_params = fec_desc(fec::fec_type_from_pt(packetType), fecData.k, fecData.m, fecData.c, fecData.seed);
         fec_msg->recv_frame->ssrc = ssrc;
+        fec_msg->rtp_ts = bufferFrame->getRtpTimestamp();
+        fec_msg->capture_ts = captureTs;
         fec_msg->pckt_list = std::move(fecPacketData);
         fec_msg->received_pkts_cum = stats.getReceivedPacketsTotal();
         fec_msg->expected_pkts_cum = stats.getExpectedPacketsTotal();
@@ -2610,7 +2765,7 @@ bool decode_video_frame(std::unique_ptr<BufferFrame> bufferFrame, vcodec_state* 
         decoder->fec_queue.push(std::move(fec_msg));
         auto t1 = std::chrono::steady_clock::now();
         double tpf = 1.0 / decoder->display_desc.fps;
-        if (std::chrono::duration_cast<std::chrono::duration<double>>(t1 - t0).count() > tpf && decoder->stats.displayed > 20) {
+        if (std::chrono::duration_cast<std::chrono::duration<double>>(t1 - t0).count() > tpf && decoder->stats.shown() > 20) {
                 decoder->slow_msg.print("Your computer may be too SLOW to play this !!!\n");
         }
 

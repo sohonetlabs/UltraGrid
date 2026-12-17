@@ -50,6 +50,8 @@
 #include "debug.h"
 #include "host.h"
 #include "lib_common.h"
+#include "utils/frame_scheduler.hpp"
+#include "utils/media_time.h"
 #include "utils/misc.h"
 #include "video.h"
 #include "video_decompress.h"
@@ -59,7 +61,10 @@
 
 #include <cmpto_j2k_dec.h>
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <queue>
@@ -80,6 +85,7 @@ struct decoded_frame {
         char *data;
         size_t len;
         uint32_t frame_seq;
+        int64_t decoded_ns;
 };
 
 /// Carried through the codec as image custom data
@@ -90,7 +96,7 @@ struct image_tag {
 
 struct state_decompress_j2k {
         state_decompress_j2k(unsigned int mif)
-                : max_in_frames(mif) {}
+                : max_in_frames(mif), max_decoded_frames(mif + 1 + DECODED_QUEUE_HEADROOM) {}
         cmpto_j2k_dec_ctx *decoder{};
         cmpto_j2k_dec_cfg *settings{};
 
@@ -104,9 +110,11 @@ struct state_decompress_j2k {
         pthread_t thread_id{};
         unsigned int max_in_frames; ///< maximal frames that can be "in progress"
         unsigned int in_frames{}; ///< actual number of decompressed frames
+        unsigned int max_decoded_frames; ///< guarded by lock
 
         unsigned long long int dropped{}; ///< number of dropped frames because queue was full
         unsigned long long int uncollected_dropped{}; ///< guarded by lock
+        int64_t popped_decoded_ns{}; ///< guarded by lock
 
         StageLatencyStats decode_stats{"J2K decode stats", true};
 
@@ -216,7 +224,7 @@ static void *decompress_j2k_worker(void *args) {
 
         {
             std::lock_guard<std::mutex> lk(s->lock);
-            if (s->decompressed_frames.size() >= s->max_in_frames + 1 + DECODED_QUEUE_HEADROOM) {
+            if (s->decompressed_frames.size() >= s->max_decoded_frames) {
                 free(s->decompressed_frames.front().data);
                 s->decompressed_frames.pop();
                 if (s->uncollected_dropped++ % 10 == 0) {
@@ -224,7 +232,7 @@ static void *decompress_j2k_worker(void *args) {
                             MOD_NAME, s->uncollected_dropped);
                 }
             }
-            s->decompressed_frames.push({buffer, len, tag.frame_seq});
+            s->decompressed_frames.push({buffer, len, tag.frame_seq, media_time_raw_now_ns()});
         }
     }
 
@@ -324,12 +332,28 @@ static void clear_decompressed_frames(struct state_decompress_j2k *s)
         }
 }
 
+/// Scheduled output holds decoded frames until their slot, up to the scheduler's maximum lead.
+/// The whole queue is capped well inside the display's timestamp ring, or queued frames would lose their timestamps.
+static unsigned int decoded_queue_headroom(double fps, unsigned int in_flight)
+{
+        if (!scheduled_output_requested(get_commandline_param("scheduled-output")) || fps <= 0) {
+                return DECODED_QUEUE_HEADROOM;
+        }
+        const auto max_lead_frames = static_cast<unsigned int>(FrameScheduler::max_lead_frames(llround(1e9 / fps)));
+        const unsigned int ring_room = FrameTimestamps::CAPACITY / 2 > in_flight ? FrameTimestamps::CAPACITY / 2 - in_flight : 0;
+        return max(DECODED_QUEUE_HEADROOM, min(max_lead_frames + DECODED_QUEUE_HEADROOM, ring_room));
+}
+
 static int j2k_decompress_reconfigure(void *state, struct video_desc desc,
                 int rshift, int gshift, int bshift, int pitch, codec_t out_codec)
 {
         struct state_decompress_j2k *s = (struct state_decompress_j2k *) state;
 
         clear_decompressed_frames(s);
+        {
+                lock_guard<mutex> lk(s->lock);
+                s->max_decoded_frames = s->max_in_frames + 1 + decoded_queue_headroom(desc.fps, s->max_in_frames + 1);
+        }
 
         if (out_codec == VIDEO_CODEC_NONE) { // probe format
                 s->out_codec = VIDEO_CODEC_NONE;
@@ -477,6 +501,14 @@ static int j2k_decompress_get_property(void *state, int property, void *val, siz
                                 ret = true;
                         }
                         break;
+                case DECOMPRESS_PROPERTY_ASYNC_POPPED_DECODED_NS:
+                        if (*len >= sizeof(int64_t)) {
+                                lock_guard<mutex> lk(s->lock);
+                                *static_cast<int64_t *>(val) = s->popped_decoded_ns;
+                                *len = sizeof(int64_t);
+                                ret = true;
+                        }
+                        break;
                 default:
                         ret = false;
         }
@@ -601,6 +633,9 @@ static void j2k_decompress_empty_pop(void *state, decompress_status *status, str
         // If there us a frame waiting for us, pop it from the queue and release the lock.
         auto decoded = s->decompressed_frames.front();
         s->decompressed_frames.pop();
+        if (display_frame != nullptr) {
+                s->popped_decoded_ns = decoded.decoded_ns;
+        }
         lk.unlock();
 
         if (display_frame == nullptr) {

@@ -812,7 +812,7 @@ vidcap_bluefish444_init(struct vidcap_params *params, void **state)
 
 	printf("vidcap_bluefish444_init\n");
 
-        s = new vidcap_bluefish444_state;
+        s = new vidcap_bluefish444_state();
 
 	if(s == NULL) {
 		printf("Unable to allocate bluefish444 capture state\n");

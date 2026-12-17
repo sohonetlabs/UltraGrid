@@ -400,6 +400,7 @@ shared_ptr<video_frame> ldgm::encode(shared_ptr<video_frame> tx_frame)
                                 }
                                 vf_free(frame);
                         });
+        vf_copy_metadata(out.get(), tx_frame.get());
 
         for (unsigned int i = 0; i < tx_frame->tile_count; ++i) {
                 video_payload_hdr_t video_hdr;

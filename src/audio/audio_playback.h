@@ -46,7 +46,7 @@ extern "C" {
 
 extern int audio_init_state_ok;
 
-#define AUDIO_PLAYBACK_ABI_VERSION 6
+#define AUDIO_PLAYBACK_ABI_VERSION 7
 
 /** @anchor audio_playback_ctl_reqs
  * @name Audio playback control requests
